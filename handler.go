@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -26,16 +27,22 @@ type Bridge struct {
 	// resumeFailure is why the last resume left the session with no thread,
 	// so a later message says why it cannot run instead of "no active thread".
 	resumeFailure error
-	turnDone chan struct{}
-	emit     func(msg.Event)
+	turnDone      chan struct{}
+	// activityClock hears about everything the app-server sends; startTurn
+	// ends a turn only after cfg.TurnIdleTimeout of quiet.
+	activityClock *appServerActivityClock
+	emit          func(msg.Event)
 }
 
 func NewBridge(cfg Config, emit func(msg.Event)) *Bridge {
 	app := NewAppServer(cfg.CodexPath, cfg.CodexWSPort, cfg.CodexWorkdir)
+	activityClock := newAppServerActivityClock(time.Now)
+	app.SetActivityClock(activityClock)
 	b := &Bridge{
-		cfg:      cfg,
-		app:      app,
-		turnDone: make(chan struct{}, 1),
+		cfg:           cfg,
+		app:           app,
+		turnDone:      make(chan struct{}, 1),
+		activityClock: activityClock,
 	}
 	return b
 }
@@ -839,6 +846,7 @@ func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 	default:
 	}
 
+	b.activityClock.recordActivity()
 	if err := b.codex.TurnStart(ctx, &TurnStartParams{
 		ThreadID:       b.threadID,
 		Input:          TextInput(prompt),
@@ -850,15 +858,20 @@ func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 		return fmt.Errorf("turn/start: %w", err)
 	}
 
-	// Block until the turn completes or fails.
-	select {
-	case <-b.turnDone:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(30 * time.Minute):
-		return fmt.Errorf("turn timed out after 30 minutes")
+	// Block until the turn completes or fails, or codex goes quiet for
+	// cfg.TurnIdleTimeout. A quiet turn is interrupted, so codex stops
+	// working on a turn the bridge has already reported as ended.
+	err := waitForTurnEnd(ctx, b.turnDone, b.activityClock, b.cfg.TurnIdleTimeout)
+	var idleErr *turnIdleTimeoutError
+	if errors.As(err, &idleErr) {
+		interruptCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if interruptErr := b.codex.TurnInterrupt(interruptCtx, &TurnInterruptParams{ThreadID: b.threadID}); interruptErr != nil {
+			return fmt.Errorf("%w; interrupting the turn also failed: %v", err, interruptErr)
+		}
+		return fmt.Errorf("%w; interrupted the turn", err)
 	}
+	return err
 }
 
 // Shutdown gracefully disconnects from the app-server.

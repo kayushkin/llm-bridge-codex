@@ -32,6 +32,10 @@ type AppServer struct {
 	// instance.
 	extraArgs []string
 
+	// activityClock is handed to every client connect makes; see
+	// SetActivityClock.
+	activityClock *appServerActivityClock
+
 	notifHandlers map[string]NotificationHandler
 	reqHandlers   map[string]RequestHandler
 }
@@ -48,6 +52,14 @@ func NewAppServer(codexPath string, port int, workdir string) *AppServer {
 
 func (a *AppServer) OnNotification(method string, h NotificationHandler) {
 	a.notifHandlers[method] = h
+}
+
+// SetActivityClock sets the clock that hears about everything the app-server
+// sends. Call before Start.
+func (a *AppServer) SetActivityClock(clock *appServerActivityClock) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.activityClock = clock
 }
 
 // SetExtraArgs replaces the per-session extra args appended to
@@ -176,6 +188,7 @@ func (a *AppServer) connect() error {
 	}
 
 	client := NewWSClient(conn)
+	client.activityClock = a.activityClock
 
 	for method, h := range a.notifHandlers {
 		client.OnNotification(method, h)

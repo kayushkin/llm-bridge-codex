@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"time"
 )
 
 // Config holds all bridge configuration loaded from env vars.
@@ -53,6 +54,11 @@ type Config struct {
 	// LLMBRIDGE_SERVER_URL for non-default deployments. See
 	// prehook_proxy.go for why this exists.
 	BridgeServerURL string
+
+	// TurnIdleTimeout ends a turn when the app-server sends nothing for
+	// this long while none of its requests is pending. 0 turns it off.
+	// Set via CODEX_TURN_IDLE_TIMEOUT_SEC; see turn_idle_timeout.go.
+	TurnIdleTimeout time.Duration
 }
 
 func loadConfig() Config {
@@ -77,6 +83,12 @@ func loadConfig() Config {
 		log.Fatalf("invalid CODEX_WS_PORT: %v", err)
 	}
 	cfg.CodexWSPort = port
+
+	idleTimeout, err := turnIdleTimeoutFromEnvironment()
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg.TurnIdleTimeout = idleTimeout
 
 	if cfg.CodexWorkdir == "" {
 		cfg.CodexWorkdir, _ = os.Getwd()

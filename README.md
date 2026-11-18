@@ -90,6 +90,7 @@ Subsequent turns:
 | `CODEX_APPROVAL_MODE` | `never` | Codex approval policy. Accepted: `never`, `on-request`, `granular`, `untrusted`. |
 | `CODEX_SANDBOX` | `workspace-write` | Codex sandbox mode. Accepted: `read-only`, `workspace-write`, `danger-full-access`. |
 | `CODEX_EFFORT` | — | Codex reasoning effort, forwarded as `turn/start.effort`. |
+| `CODEX_TURN_IDLE_TIMEOUT_SEC` | `1200` | End a turn when the codex app-server sends nothing for this many seconds while none of its requests (approvals) is pending; the bridge then interrupts the turn. A busy turn runs as long as it needs. `0` turns this off; a negative or unparseable value stops the bridge at startup. |
 
 All env defaults can be overridden per-session via `start` params (`model`, `work_dir`, `permission_mode`, `sandbox`, `effort`). Setting `auto_approve=true` on `start` forces `approval=never` + `sandbox=workspace-write` regardless of env values.
 
@@ -176,7 +177,6 @@ The translation tests cover current generic item lifecycle notifications, legacy
 
 ## Known Gaps
 
-- **Hardcoded 30-minute turn timeout** (`startTurn` in `handler.go`). Long-running codex turns will be cut short.
 - **`HandleResume` is best-effort**: if `threadID` is set, it sends "Continue where you left off." as a turn; it does not call `thread/resume`. The dedicated `HandleResumeThread` does call `thread/resume` but is only reachable via the `start.resume=true` path on a fresh process.
 - **`set_model` / `set_permission_mode` / `effort` updates are in-process only**: they take effect on the next `turn/start`, but no notification is sent to codex itself.
 - **Auth is chatgpt-only**: `initAuth` only forwards `auth_mode == "chatgpt"` tokens. API-key flows or other auth modes are ignored — codex falls back to ambient credentials.

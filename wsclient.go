@@ -89,6 +89,11 @@ type WSClient struct {
 	reqMu       sync.RWMutex
 	reqHandlers map[string]RequestHandler
 
+	// activityClock, when set, hears about every message the app-server
+	// sends and every request of its still being answered, so startTurn
+	// can tell a busy turn from a wedged one.
+	activityClock *appServerActivityClock
+
 	done chan struct{}
 }
 
@@ -193,6 +198,10 @@ func (c *WSClient) ReadPump() {
 			return
 		}
 
+		if c.activityClock != nil {
+			c.activityClock.recordActivity()
+		}
+
 		var msg rawMessage
 		if err := json.Unmarshal(data, &msg); err != nil {
 			log.Printf("[ws] unmarshal error: %v", err)
@@ -234,7 +243,13 @@ func (c *WSClient) handleServerRequest(msg *rawMessage) {
 		return
 	}
 
+	if c.activityClock != nil {
+		c.activityClock.beginRequest()
+	}
 	go func() {
+		if c.activityClock != nil {
+			defer c.activityClock.endRequest()
+		}
 		result, err := handler(msg.Method, msg.Params)
 		if err != nil {
 			c.sendResponse(id, nil, &RPCError{Code: -32000, Message: err.Error()})
