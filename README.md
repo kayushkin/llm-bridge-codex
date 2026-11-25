@@ -148,9 +148,13 @@ Codex notification → canonical event mapping (selected highlights — see `tra
 | `item/started` / `item/completed` with `webSearch`, `imageView`, `imageGeneration`, or `sleep` | typed `tool_call` / `tool_result` |
 | `item/commandExecution/outputDelta`, `item/fileChange/outputDelta` | buffered as tool data; never emitted as assistant `stream` text |
 | `thread/tokenUsage/updated` | (no event — buffered, reported on next `result`) |
-| `*ApprovalRequest` (command, file change, permissions, applyPatch, exec) | auto-`approval(approve)`, response `{approved:true}` |
+| `*ApprovalRequest` (command, file change, permissions, applyPatch, exec) | posted to the session's permission gate; `approval(approve\|deny)`; codex gets `{"decision":"accept"\|"decline"}` (v1 exec and patch: `approved`/`denied`; permissions: the permissions granted) |
 
 All outbound events carry the original Codex notification payload in the `Raw` field for downstream debugging.
+
+## Permission gate
+
+bridge-server passes a PreToolUse hook in `codex_hooks` that posts every tool call to `"$LLM_BRIDGE_PERMISSION_GATE_URL"`, and sets that variable on the spawn to the session's gate (`…/permission/codex-prehook/<session>`). The command is the same in every session, so codex needs to trust it once per machine. Codex runs only a hook it trusts, so after `app-server` starts and before the first thread, the wrapper asks `hooks/list`, trusts every hook whose source is `sessionFlags` (the ones it passed with `-c`) with one `config/batchWrite` to `hooks.state."<key>".trusted_hash` in the user's `config.toml`, as codex's own trust prompt does, and lists again. A session whose gate hook is missing, disabled or untrusted, or whose variable is empty, fails to start. Hooks from a repository or from the user's own config are never trusted, and `bypass_hook_trust` is not used. Approval requests go to the same address; there is no default server address.
 
 ## Session Discovery
 

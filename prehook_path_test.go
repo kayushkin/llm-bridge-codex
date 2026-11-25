@@ -4,39 +4,18 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
 )
 
-// TestPrehookBridgeIDStaysOnePathSegment pins that the bridge session id
-// gateViaPrehook puts in the permission-gate URL occupies exactly one path
-// segment on the wire.
-//
-// Why it matters here specifically: the gate is fail-closed, so an id that
-// slides into a neighboring route does not open a hole — it denies. What it
-// does instead is make a denial ambiguous, because "the rule engine said no"
-// and "the request never reached the rule engine" arrive as the same non-2xx.
-// Escaping keeps the request addressed at the engine.
-//
-// It asserts r.RequestURI, NOT r.URL.Path. Go's server has already decoded
-// %2F back to a slash by the time it fills URL.Path, so a URL.Path assertion
-// reads identically whether or not the client escaped anything.
-func TestPrehookBridgeIDStaysOnePathSegment(t *testing.T) {
-	ids := []struct {
-		name string
-		id   string
-	}{
-		{"well formed", "br_01HXYZ"},
-		{"fragment", "br#frag"},
-		{"query", "br?allow=1"},
-		{"extra segment", "a/b"},
-		{"climbs out of the collection", "../permission"},
-		{"space", "br one"},
-		{"already percent encoded", "br%2Fb"},
-	}
-
-	for _, probe := range ids {
-		t.Run(probe.name, func(t *testing.T) {
+// TestPrehookPostsToTheGateAddressAsGiven pins that gateViaPrehook posts to the
+// address the spawn set, byte for byte. bridge-server escapes the session id
+// into one path segment when it builds that address; were the wrapper to
+// rebuild or re-escape it, %2F would turn into %252F and the request would
+// address no session. It asserts r.RequestURI, not r.URL.Path, because Go's
+// server has already decoded %2F by the time it fills URL.Path.
+func TestPrehookPostsToTheGateAddressAsGiven(t *testing.T) {
+	for _, escapedID := range []string{"br_01HXYZ", "a%2Fb", "br%23frag", "br%3Fallow=1", "br%20one"} {
+		t.Run(escapedID, func(t *testing.T) {
 			var got string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				got = r.RequestURI
@@ -45,11 +24,12 @@ func TestPrehookBridgeIDStaysOnePathSegment(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			gateViaPrehook(context.Background(), srv.URL, probe.id, "Bash", map[string]any{}, "tu_1")
-
-			want := "/permission/codex-prehook/" + url.PathEscape(probe.id)
-			if got != want {
-				t.Errorf("id %q addressed %q, want %q", probe.id, got, want)
+			path := "/permission/codex-prehook/" + escapedID
+			if approved, reason := gateViaPrehook(context.Background(), srv.URL+path, "bridge-1", "Bash", map[string]any{}, "tu_1"); !approved {
+				t.Fatalf("an allow over a 200 was denied: %s", reason)
+			}
+			if got != path {
+				t.Errorf("posted to %q, want the address as given, %q", got, path)
 			}
 		})
 	}

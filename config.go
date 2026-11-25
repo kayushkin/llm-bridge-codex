@@ -48,12 +48,16 @@ type Config struct {
 	// Set via CODEX_DISABLE_SANDBOX=1. Off by default.
 	DisableSandbox bool
 
-	// BridgeServerURL is where the codex bridge POSTs approval-request
-	// gating decisions (the bridge-side proxy for codex's broken hook
-	// firing). Defaults to http://localhost:8160. Configurable via
-	// LLMBRIDGE_SERVER_URL for non-default deployments. See
-	// prehook_proxy.go for why this exists.
-	BridgeServerURL string
+	// PermissionGateURL is this session's permission gate on bridge-server,
+	// its full address (/permission/codex-prehook/<session>), which the spawn
+	// sets in LLM_BRIDGE_PERMISSION_GATE_URL. The bridge's PreToolUse hook
+	// posts every tool call there, and the approval requests codex sends are
+	// posted there too (prehook_proxy.go). There is no default: until
+	// 2026-11-25 an unset address fell back to localhost:8160, which on a
+	// runner machine is the tunnel to another bridge, so a test server's
+	// session was answered by the production bridge. An empty address fails
+	// the session start (ensureTheBridgesHooksAreTrusted).
+	PermissionGateURL string
 
 	// TurnIdleTimeout ends a turn when the app-server sends nothing for
 	// this long while none of its requests is pending. 0 turns it off.
@@ -63,14 +67,14 @@ type Config struct {
 
 func loadConfig() Config {
 	cfg := Config{
-		CodexPath:       envOr("CODEX_PATH", "codex"),
-		CodexModel:      os.Getenv("CODEX_MODEL"),
-		CodexWorkdir:    os.Getenv("CODEX_WORKDIR"),
-		ApprovalMode:    envOr("CODEX_APPROVAL_MODE", "never"),
-		SandboxPolicy:   envOr("CODEX_SANDBOX", "workspace-write"),
-		Effort:          os.Getenv("CODEX_EFFORT"),
-		DisableSandbox:  envBool("CODEX_DISABLE_SANDBOX"),
-		BridgeServerURL: envOr("LLMBRIDGE_SERVER_URL", "http://localhost:8160"),
+		CodexPath:         envOr("CODEX_PATH", "codex"),
+		CodexModel:        os.Getenv("CODEX_MODEL"),
+		CodexWorkdir:      os.Getenv("CODEX_WORKDIR"),
+		ApprovalMode:      envOr("CODEX_APPROVAL_MODE", "never"),
+		SandboxPolicy:     envOr("CODEX_SANDBOX", "workspace-write"),
+		Effort:            os.Getenv("CODEX_EFFORT"),
+		DisableSandbox:    envBool("CODEX_DISABLE_SANDBOX"),
+		PermissionGateURL: os.Getenv(permissionGateURLEnvironmentVariable),
 	}
 
 	// CODEX_WS_PORT="0" (the default) makes the bridge pick an ephemeral

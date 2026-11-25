@@ -123,7 +123,7 @@ func respondAllow(reason string) http.HandlerFunc {
 // gateWithContractArgs calls gateViaPrehook with this file's fixed arguments, so
 // every test drives the same payload and only the response varies.
 func gateWithContractArgs(baseURL string) (bool, string) {
-	return gateViaPrehook(context.Background(), baseURL, contractBridgeID,
+	return gateViaPrehook(context.Background(), testGateURL(baseURL, contractBridgeID), contractBridgeID,
 		contractToolName, contractToolInput(), contractToolUseID)
 }
 
@@ -248,7 +248,7 @@ func TestPrehookFailsClosedOnARedirect(t *testing.T) {
 func TestPrehookFailsClosedWhenThePayloadCannotBeMarshalled(t *testing.T) {
 	srv, _ := recordingPrehook(t, respondAllow("must not be reached"))
 
-	approved, reason := gateViaPrehook(context.Background(), srv.URL, contractBridgeID,
+	approved, reason := gateViaPrehook(context.Background(), testGateURL(srv.URL, contractBridgeID), contractBridgeID,
 		contractToolName, make(chan int), contractToolUseID)
 	if approved {
 		t.Fatalf("an unmarshalable tool_input must fail closed; gateViaPrehook approved")

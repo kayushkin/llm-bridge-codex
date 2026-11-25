@@ -166,7 +166,7 @@ func TestPrehookErrorBodyLogKeepsExactlyTheShippedBudget(t *testing.T) {
 
 	var approved bool
 	out := captureLog(t, func() {
-		approved, _ = gateViaPrehook(context.Background(), srv.URL, "bridge-1", "unified_exec", nil, "call-1")
+		approved, _ = gateViaPrehook(context.Background(), testGateURL(srv.URL, "bridge-1"), "bridge-1", "unified_exec", nil, "call-1")
 	})
 
 	// The gate is fail-closed, and a test that drove the error path without
@@ -197,7 +197,7 @@ func TestPrehookDecisionReasonLogKeepsExactlyTheShippedBudget(t *testing.T) {
 	var approved bool
 	var gotReason string
 	out := captureLog(t, func() {
-		approved, gotReason = gateViaPrehook(context.Background(), srv.URL, "bridge-1", "unified_exec", nil, "call-1")
+		approved, gotReason = gateViaPrehook(context.Background(), testGateURL(srv.URL, "bridge-1"), "bridge-1", "unified_exec", nil, "call-1")
 	})
 
 	if approved {

@@ -452,13 +452,42 @@ type FileChangeApprovalRequest struct {
 	Patch    string `json:"patch,omitempty"`
 }
 
+// PermissionsApprovalRequest asks for more sandbox permissions. Permissions
+// is a profile object ({"fileSystem":…,"network":…}), kept raw so a granted
+// answer hands back exactly what was asked for.
 type PermissionsApprovalRequest struct {
-	ThreadID    string   `json:"threadId"`
-	ItemID      string   `json:"itemId"`
-	Permissions []string `json:"permissions"`
+	ThreadID    string          `json:"threadId"`
+	ItemID      string          `json:"itemId"`
+	Permissions json.RawMessage `json:"permissions"`
 }
 
-type ApprovalResponse struct {
-	Approved bool   `json:"approved"`
-	Reason   string `json:"reason,omitempty"`
+// ApprovalDecisionResponse answers a command, file change, exec or patch
+// approval request; every such response schema requires decision.
+type ApprovalDecisionResponse struct {
+	Decision string `json:"decision"`
+}
+
+// PermissionsApprovalResponse answers item/permissions/requestApproval with
+// the permissions granted ({} for none) and how long they hold.
+type PermissionsApprovalResponse struct {
+	Permissions json.RawMessage `json:"permissions"`
+	Scope       string          `json:"scope"`
+}
+
+// acceptOrDecline is the decision for item/commandExecution and
+// item/fileChange approval requests.
+func acceptOrDecline(approved bool) string {
+	if approved {
+		return "accept"
+	}
+	return "decline"
+}
+
+// approvedOrDenied is the decision for the protocol v1 execCommandApproval and
+// applyPatchApproval requests.
+func approvedOrDenied(approved bool) string {
+	if approved {
+		return "approved"
+	}
+	return "denied"
 }

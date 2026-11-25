@@ -8,74 +8,43 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"time"
 )
 
-// escapePathSegment percent-encodes a bridge session id so it occupies exactly
-// one path segment on the wire.
+// gateViaPrehook posts a codex approval request to the session's permission
+// gate, gateURL (the full …/permission/codex-prehook/<session> address the
+// spawn set in LLM_BRIDGE_PERMISSION_GATE_URL, with the session id already
+// escaped by bridge-server), and returns the decision.
 //
-// The id is assigned by the bridge-server rather than typed by a user, so this
-// is the cheap half of a gate rather than a repair of a live bypass: an id
-// carrying "/", "?" or "#" addresses some other endpoint, and the non-2xx that
-// comes back is denied by the fail-closed paths below. Escaping keeps the
-// request addressed at the rule engine, so a denial means the engine said no
-// rather than that nobody was asked.
+// The gate for every tool call is the bridge's PreToolUse hook, which codex
+// runs once this wrapper has trusted it (hook_trust.go). Approval requests
+// come on top of that, when approval_policy = on-request and a call wants out
+// of the sandbox, and are asked of the same gate.
 //
-// PathEscape is a no-op for every well-formed bridge session id.
-func escapePathSegment(segment string) string {
-	return url.PathEscape(segment)
-}
-
-// gateViaPrehook proxies a codex approval-request to the bridge-server's
-// PreToolUse prehook URL and returns the decision.
-//
-// Why this exists: codex does not run PreToolUse hooks for a session the
-// app-server starts unless that session asks it to.
-//
-// Measured on codex 0.147.0, five hook events configured, one variable
-// changed between runs:
-//
-//	thread/start config {}                            → 0 hooks fired
-//	thread/start config {"bypass_hook_trust": true}    → all 5 fired
-//
-// Two things make that easy to misread, and both cost time here before:
-// the --dangerously-bypass-hook-trust CLI flag is parsed by the exec and
-// tui front ends, so it does nothing for app-server; and hooks/list keeps
-// reporting trustStatus "untrusted" for hooks that then fire, because it
-// describes stored config rather than the running thread. Upstream issue
-// 21639 reads like the same bug and is not — it is about the Desktop app.
-//
-// So hooks are reachable, and this proxy is still the gate, because a hook
-// that fires is an observation while an approval request blocks the turn
-// until answered. Turning on bypass_hook_trust would also trust hooks a
-// repository ships in .codex/hooks.json, which is a decision about running
-// third-party code, not a translation detail. Instead we configure
-// codex with `approval_policy = on-request` so codex sends its NATIVE
-// WebSocket *ApprovalRequest events to us when it's about to do
-// something potentially risky. The bridge intercepts those and routes
-// them through the same prehook URL CC uses, so bridge-server's
-// permission flow is identical regardless of harness.
+// Hooks did not run until 2026-11-25. Codex runs only a hook it trusts, and
+// the bridge's was untrusted; bypass_hook_trust on thread/start would make
+// them run (measured on codex 0.147), but it also trusts hooks a repository
+// ships in .codex/hooks.json, which is a decision about running someone
+// else's code, so it is not used. The --dangerously-bypass-hook-trust flag
+// works only for the exec and tui front ends.
 //
 // The payload shape matches ccPrehookPayload on the server side — same
 // JSON fields, same response contract — so the existing prehook handler
-// works unchanged. The only difference vs CC: the codex BRIDGE makes
-// the HTTP call instead of the codex CLI's hook runner.
+// works unchanged.
 //
 // Returns (approved, reason). On HTTP / decode errors the call is denied
 // (fail-closed) — a permission gate that returns "allow" on error would
-// silently bypass the rule engine, which is exactly the bug we just
-// finished diagnosing.
+// silently bypass the rule engine.
 //
 // timeout is intentionally generous (24h) because the prehook may park
 // for a human resolver via the parked-asks banner; codex's own WebSocket
 // keeps the approval-request open without timing out on our side.
-func gateViaPrehook(ctx context.Context, baseURL, bridgeID, toolName string, toolInput any, toolUseID string) (bool, string) {
+func gateViaPrehook(ctx context.Context, gateURL, bridgeID, toolName string, toolInput any, toolUseID string) (bool, string) {
 	payload := map[string]any{
-		"session_id":   bridgeID,
-		"tool_name":    toolName,
-		"tool_input":   toolInput,
-		"tool_use_id":  toolUseID,
+		"session_id":      bridgeID,
+		"tool_name":       toolName,
+		"tool_input":      toolInput,
+		"tool_use_id":     toolUseID,
 		"hook_event_name": "PreToolUse",
 	}
 	body, err := json.Marshal(payload)
@@ -84,7 +53,7 @@ func gateViaPrehook(ctx context.Context, baseURL, bridgeID, toolName string, too
 		return false, fmt.Sprintf("marshal prehook payload: %v", err)
 	}
 
-	url := baseURL + "/permission/codex-prehook/" + escapePathSegment(bridgeID)
+	url := gateURL
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		log.Printf("[prehook-proxy] build request: %v", err)

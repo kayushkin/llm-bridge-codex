@@ -29,12 +29,11 @@ type Translator struct {
 	clientID string // frontend correlation key (passed through unchanged)
 	emit     func(msg.Event)
 
-	// bridgeServerURL is bridge-server's base URL (no trailing slash).
-	// Used by approval-request handlers to proxy gating decisions through
-	// /permission/codex-prehook/{bridge_id}. See gateViaPrehook for why the
-	// approval flow, rather than hooks, is the gate.
-	// Set via SetBridgeServerURL after construction.
-	bridgeServerURL string
+	// permissionGateURL is this session's permission gate, the full address
+	// (…/permission/codex-prehook/{bridge_id}) the spawn set in
+	// LLM_BRIDGE_PERMISSION_GATE_URL. Approval-request handlers post each
+	// request there. Set via SetPermissionGateURL after construction.
+	permissionGateURL string
 
 	// Per-turn accumulators.
 	text           map[string]*strings.Builder // threadID → accumulated text
@@ -52,13 +51,12 @@ type Translator struct {
 	subagentActivities map[string]struct{}
 }
 
-// SetBridgeServerURL configures where approval-request handlers POST
-// their gating decisions. Empty / unset disables the prehook proxy and
-// falls back to auto-approve (the legacy behavior).
-func (t *Translator) SetBridgeServerURL(url string) {
+// SetPermissionGateURL sets where approval-request handlers post each
+// request. Empty denies every approval request.
+func (t *Translator) SetPermissionGateURL(url string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.bridgeServerURL = url
+	t.permissionGateURL = url
 }
 
 func NewTranslator(sessionID, clientID string, emit func(msg.Event)) *Translator {
@@ -997,43 +995,31 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 }
 
 // RegisterApprovalHandlers wires codex's WebSocket *ApprovalRequest events
-// to the bridge-server prehook URL.
+// to the session's permission gate.
 //
-// Why this isn't auto-approve any more: codex 0.130's PreToolUse hook
-// firing is broken upstream (issue #21639). Instead of routing gating
-// through codex's hook layer, we use codex's NATIVE approval-request
-// flow (sent when approval_policy = on-request) and proxy each request
-// to the bridge-server prehook. The user-visible result is identical to
-// what working hooks would give us: parked-ask banner in Rules mode,
-// allow/deny per permission-store rules, etc.
+// Codex sends these when approval_policy = on-request and a call wants out of
+// the sandbox (see applyCanonicalPermissionMode); the bridge's PreToolUse
+// hook has already gated the call by then. Each request is posted to the
+// gate, and the answer is given in the shape each method's schema requires:
+// codex 0.170 to 0.172 refuse the old {"approved":bool} with "missing field
+// decision" and reject the call even after a person approved it.
 //
-// The bridge MUST be configured with approval_policy = on-request (or
-// untrusted) for codex to actually send these requests — see
-// applyCanonicalPermissionMode. Bypass mode keeps approval_policy = never
-// and never reaches these handlers.
+//   - item/commandExecution and item/fileChange: decision accept / decline
+//   - execCommandApproval and applyPatchApproval (protocol v1): decision
+//     approved / denied
+//   - item/permissions: the permissions granted, all those asked for or none
 //
-// fail-OPEN, and deliberately: if t.bridgeServerURL is empty (legacy /
-// unconfigured), we fall back to auto-approve so we don't silently break
-// sessions; loud log. gateViaPrehook below is fail-closed on every error it
-// can return, so this is the one branch on the path that lets a tool run
-// without a rule ever being consulted. This label read "fail-closed:" until
-// 2026-08-15, which is the opposite of what the sentence after it describes.
-//
-// Nothing in this function keeps that branch unreachable. It is unreachable
-// today only because SetBridgeServerURL's single caller passes
-// envOr("LLMBRIDGE_SERVER_URL", …), and envOr substitutes its fallback for an
-// empty value as well as an unset one. Pinned by
-// TestTheAutoApproveFallbackIsConfinedToAnEmptyURL.
+// Fail-closed: an empty gate address denies every request.
 func (t *Translator) RegisterApprovalHandlers(srv *AppServer) {
 	srv.OnRequest("item/commandExecution/requestApproval", func(_ string, params json.RawMessage) (json.RawMessage, error) {
 		var req CommandApprovalRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, err
 		}
-		approved, reason := t.gateApproval("unified_exec", map[string]any{
+		approved, _ := t.gateApproval("unified_exec", map[string]any{
 			"command": req.Command,
 		}, req.ItemID, params)
-		return json.Marshal(ApprovalResponse{Approved: approved, Reason: reason})
+		return json.Marshal(ApprovalDecisionResponse{Decision: acceptOrDecline(approved)})
 	})
 
 	srv.OnRequest("item/fileChange/requestApproval", func(_ string, params json.RawMessage) (json.RawMessage, error) {
@@ -1041,11 +1027,11 @@ func (t *Translator) RegisterApprovalHandlers(srv *AppServer) {
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, err
 		}
-		approved, reason := t.gateApproval("apply_patch", map[string]any{
+		approved, _ := t.gateApproval("apply_patch", map[string]any{
 			"path":  req.Path,
 			"patch": req.Patch,
 		}, req.ItemID, params)
-		return json.Marshal(ApprovalResponse{Approved: approved, Reason: reason})
+		return json.Marshal(ApprovalDecisionResponse{Decision: acceptOrDecline(approved)})
 	})
 
 	srv.OnRequest("item/permissions/requestApproval", func(_ string, params json.RawMessage) (json.RawMessage, error) {
@@ -1053,15 +1039,19 @@ func (t *Translator) RegisterApprovalHandlers(srv *AppServer) {
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, err
 		}
-		approved, reason := t.gateApproval("request_permissions", map[string]any{
+		approved, _ := t.gateApproval("request_permissions", map[string]any{
 			"permissions": req.Permissions,
 		}, req.ItemID, params)
-		return json.Marshal(ApprovalResponse{Approved: approved, Reason: reason})
+		granted := json.RawMessage(`{}`)
+		if approved && len(req.Permissions) > 0 && string(req.Permissions) != "null" {
+			granted = req.Permissions
+		}
+		return json.Marshal(PermissionsApprovalResponse{Permissions: granted, Scope: "turn"})
 	})
 
 	srv.OnRequest("applyPatchApproval", func(_ string, params json.RawMessage) (json.RawMessage, error) {
-		approved, reason := t.gateApproval("apply_patch", json.RawMessage(params), "", params)
-		return json.Marshal(ApprovalResponse{Approved: approved, Reason: reason})
+		approved, _ := t.gateApproval("apply_patch", json.RawMessage(params), "", params)
+		return json.Marshal(ApprovalDecisionResponse{Decision: approvedOrDenied(approved)})
 	})
 
 	srv.OnRequest("execCommandApproval", func(_ string, params json.RawMessage) (json.RawMessage, error) {
@@ -1069,10 +1059,10 @@ func (t *Translator) RegisterApprovalHandlers(srv *AppServer) {
 			Command string `json:"command,omitempty"`
 		}
 		_ = json.Unmarshal(params, &req)
-		approved, reason := t.gateApproval("unified_exec", map[string]any{
+		approved, _ := t.gateApproval("unified_exec", map[string]any{
 			"command": req.Command,
 		}, "", params)
-		return json.Marshal(ApprovalResponse{Approved: approved, Reason: reason})
+		return json.Marshal(ApprovalDecisionResponse{Decision: approvedOrDenied(approved)})
 	})
 
 	// Headless: reject user input and dynamic tool calls.
@@ -1094,10 +1084,9 @@ func (t *Translator) RegisterApprovalHandlers(srv *AppServer) {
 }
 
 // gateApproval is the shared body of every *ApprovalRequest handler:
-// proxy the request to bridge-server's prehook URL (or fall back to
-// auto-approve when no URL is configured), then emit an EventApproval
-// so the canonical event stream stays unchanged regardless of which
-// path was taken.
+// post the request to the session's permission gate (or deny it when there
+// is no gate address), then emit an EventApproval so the canonical event
+// stream records the decision.
 //
 // toolName is the codex-side tool name — passed straight through to
 // permission-store, no remapping. tool_use_id correlates the approval
@@ -1106,23 +1095,24 @@ func (t *Translator) RegisterApprovalHandlers(srv *AppServer) {
 // preserved on event.Raw.
 func (t *Translator) gateApproval(toolName string, toolInput any, toolUseID string, rawParams json.RawMessage) (bool, string) {
 	// Snapshot the URL + bridgeID under the lock — they can change as the
-	// session evolves (SetBridgeServerURL / SetSessionID), but each
+	// session evolves (SetPermissionGateURL / SetSessionID), but each
 	// approval should use a consistent snapshot.
 	t.mu.Lock()
-	baseURL := t.bridgeServerURL
+	gateURL := t.permissionGateURL
 	bridgeID := t.bridgeID
 	t.mu.Unlock()
 
 	var approved bool
 	var reason string
-	if baseURL == "" {
-		// Legacy / unconfigured: fall back to auto-approve so we don't
-		// silently break sessions. Loud log so this stays visible.
-		log.Printf("[approval] bridgeServerURL unset — falling back to auto-approve %s", toolName)
-		approved = true
-		reason = "auto-approved (no bridge URL configured)"
+	if gateURL == "" {
+		// Until 2026-11-25 this approved every request. The session start
+		// now fails without a gate address, so this is not reached in a
+		// running session; if it ever is, nothing runs unchecked.
+		log.Printf("[approval] no permission gate address — denying %s", toolName)
+		approved = false
+		reason = "denied: no permission gate address (" + permissionGateURLEnvironmentVariable + " is empty)"
 	} else {
-		approved, reason = gateViaPrehook(context.Background(), baseURL, bridgeID, toolName, toolInput, toolUseID)
+		approved, reason = gateViaPrehook(context.Background(), gateURL, bridgeID, toolName, toolInput, toolUseID)
 	}
 
 	// Emit EventApproval so consumers (event log, UI, etc.) see the

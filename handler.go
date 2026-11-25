@@ -78,7 +78,7 @@ func (b *Bridge) Init(ctx context.Context, sessionID, clientID string, emit func
 	b.clientID = clientID
 	b.emit = emit
 	b.trans = NewTranslator(sessionID, clientID, emit)
-	b.trans.SetBridgeServerURL(b.cfg.BridgeServerURL)
+	b.trans.SetPermissionGateURL(b.cfg.PermissionGateURL)
 
 	// Open the local chain store. Failure here is fatal — without state.db we
 	// can't track resume chains and would silently regress to the
@@ -162,6 +162,14 @@ func (b *Bridge) ensureAppServer(ctx context.Context) error {
 
 	b.codex = NewCodex(b.app.Client())
 
+	// Before any thread exists: make codex run the bridge's hooks, and refuse
+	// the session when its permission gate will not run.
+	if err := b.ensureTheBridgesHooksAreTrusted(ctx); err != nil {
+		b.app.Kill()
+		b.codex = nil
+		return fmt.Errorf("permission gate: %w", err)
+	}
+
 	// Try to authenticate from stored tokens.
 	if err := b.initAuth(ctx); err != nil {
 		log.Printf("[bridge] auth init: %v (continuing without auth)", err)
@@ -181,9 +189,11 @@ func (b *Bridge) buildAppServerExtraArgs() ([]string, error) {
 	if b.cfg.DisableNetwork {
 		args = append(args, "-c", "sandbox_workspace_write.network_access=false")
 	}
-	if hookArgs := b.codexHookArgs(); len(hookArgs) > 0 {
-		args = append(args, hookArgs...)
+	hookArgs, err := b.codexHookArgs()
+	if err != nil {
+		return nil, err
 	}
+	args = append(args, hookArgs...)
 	disablingArgs, err := appServerArgsDisablingTools(b.cfg.DisabledTools)
 	if err != nil {
 		return nil, err
@@ -197,17 +207,15 @@ func (b *Bridge) buildAppServerExtraArgs() ([]string, error) {
 // arguments. One -c arg per top-level event key so codex doesn't have
 // to parse a single mega-blob.
 //
-// Returns an empty slice when CodexHooks is empty / unparseable; the
-// error is logged but not propagated since hook injection is best-effort
-// (a misformed config shouldn't kill the session).
-func (b *Bridge) codexHookArgs() []string {
+// An unparseable tree is an error. It used to be logged and dropped, and the
+// session started without the permission gate the tree carries.
+func (b *Bridge) codexHookArgs() ([]string, error) {
 	if len(b.cfg.CodexHooks) == 0 {
-		return nil
+		return nil, nil
 	}
 	var tree map[string]json.RawMessage
 	if err := json.Unmarshal(b.cfg.CodexHooks, &tree); err != nil {
-		log.Printf("[bridge] codex_hooks unparseable: %v", err)
-		return nil
+		return nil, fmt.Errorf("codex_hooks unparseable: %w", err)
 	}
 	keys := make([]string, 0, len(tree))
 	for k := range tree {
@@ -219,17 +227,15 @@ func (b *Bridge) codexHookArgs() []string {
 	for _, event := range keys {
 		var value any
 		if err := json.Unmarshal(tree[event], &value); err != nil {
-			log.Printf("[bridge] codex_hooks.%s unparseable: %v", event, err)
-			continue
+			return nil, fmt.Errorf("codex_hooks.%s unparseable: %w", event, err)
 		}
 		inline, err := jsonValueToInlineTOML(value)
 		if err != nil {
-			log.Printf("[bridge] codex_hooks.%s: TOML render: %v", event, err)
-			continue
+			return nil, fmt.Errorf("codex_hooks.%s: TOML render: %w", event, err)
 		}
 		args = append(args, "-c", fmt.Sprintf("hooks.%s=%s", event, inline))
 	}
-	return args
+	return args, nil
 }
 
 func sortStringsForOrder(s []string) {
@@ -467,15 +473,13 @@ func isCanonicalPermissionMode(m string) bool {
 // ApprovalMode + SandboxPolicy combo, applied per-turn via TurnStart so the
 // mode change takes effect on the next turn without respawning codex.
 //
-// approval_policy = "on-request" for every gated-by-prehook mode (NOT
-// "never"). Reason: we gate on codex's NATIVE approval-request flow rather
-// than on hooks, because an approval request blocks the turn until it is
-// answered and a hook does not. See gateViaPrehook for the measurements
-// behind that choice — codex sends *ApprovalRequest events over the WebSocket
-// when approval_policy = on-request, and the bridge's
-// RegisterApprovalHandlers proxies each one to the bridge-server prehook
-// URL. From the user's POV the result is identical to working hooks:
-// parked-ask banner, permission-store rules, allow/deny.
+// The gate itself is the bridge's PreToolUse hook, which codex runs before
+// every tool call in every mode once it is trusted
+// (ensureTheBridgesHooksAreTrusted), whatever the sandbox. approval_policy =
+// "on-request" in every gated mode adds codex's own approval requests, which
+// codex sends only when a call wants out of the sandbox; the bridge's
+// RegisterApprovalHandlers posts each one to the same gate. Bypass uses
+// "never": the gate allows everything there anyway.
 //
 // Sandbox varies by mode (defense-in-depth — codex still enforces it
 // where bwrap works; on hosts where bwrap is broken, CODEX_DISABLE_SANDBOX
@@ -491,7 +495,7 @@ func isCanonicalPermissionMode(m string) bool {
 func (b *Bridge) applyCanonicalPermissionMode(mode string) {
 	switch mode {
 	case msg.PermissionModeBlockAll, msg.PermissionModeAskAll:
-		// Bridge denies/parks every call via the approval-request proxy.
+		// The gate hook denies or parks every call.
 		b.cfg.ApprovalMode = "on-request"
 		b.cfg.SandboxPolicy = "workspace-write"
 	case msg.PermissionModePlan, msg.PermissionModeRead:
@@ -502,7 +506,7 @@ func (b *Bridge) applyCanonicalPermissionMode(mode string) {
 		b.cfg.ApprovalMode = "on-request"
 		b.cfg.SandboxPolicy = "read-only"
 	case msg.PermissionModeAsk:
-		// Bridge prehook is the gate via the approval-request proxy.
+		// The gate hook decides each call.
 		// Explicitly reset both axes so a previous mode (e.g. Bypass →
 		// danger-full-access) doesn't leak into Ask. Without this reset,
 		// switching from Bypass back to Ask would keep the wide-open

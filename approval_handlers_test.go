@@ -23,35 +23,14 @@ import (
 // file is about the frame above it, and the split matters more than usual here,
 // because the two frames disagree about what to do when something is wrong.
 //
-// # The one path on this file that fails OPEN
+// # No gate address denies
 //
-//	if baseURL == "" {
-//	    log.Printf("[approval] bridgeServerURL unset — falling back to auto-approve %s", toolName)
-//	    approved = true
-//
-// gateViaPrehook is fail-closed on all five of its error returns. Its caller then
-// auto-approves EVERY tool call when the bridge URL is empty — by design, with a
-// loud log, and reached by a plain empty string. Whatever one thinks of that
-// trade, it is the single branch on this path that lets a tool run without a rule
-// ever being consulted. Nothing asserted it approved, nothing asserted it logged,
-// and nothing asserted it was confined to the empty-URL case, so a condition
-// drifting to something reachable in a CONFIGURED session would have been a
-// silent, fleet-wide permission bypass with every suite green.
-//
-// How reachable it is TODAY, measured rather than assumed, because the paragraph
-// above reads worse than the truth and the next reader deserves the number:
-// SetBridgeServerURL has exactly one caller (handler.go:68, immediately after
-// NewTranslator), and it is passed cfg.BridgeServerURL, which comes from
-// envOr("LLMBRIDGE_SERVER_URL", "http://localhost:8160") — and envOr returns its
-// fallback for an empty env var as well as an unset one. So no configuration can
-// currently produce an empty URL, and the branch is unreachable in production.
-//
-// It is worth testing anyway, and the reason is the whole point of this file:
-// NOTHING KEEPS IT UNREACHABLE. Its unreachability is a property of one caller
-// and one helper's empty-string handling, both several files away, neither
-// mentioning the gate. A second construction site, a switch from envOr to
-// os.LookupEnv, or a config field that legitimately allows "" would each make it
-// live, and none of them would look like a permissions change while being made.
+// Until 2026-11-25 an empty bridge URL made gateApproval approve every
+// request without asking any rule, and only the wrapper's fallback to
+// localhost:8160 kept that branch out of reach. The wrapper now takes the
+// gate's whole address from the spawn (LLM_BRIDGE_PERMISSION_GATE_URL), has no
+// fallback, and refuses to start a session without it; an empty address that
+// reaches gateApproval anyway denies, logged under [approval].
 //
 // # The five tool_input shapes permission-store actually matches on
 //
@@ -105,6 +84,15 @@ type approvalFixture struct {
 //
 // Events are appended from whichever goroutine calls a handler; every test here
 // calls them serially and reads the slice afterwards, so no lock is needed.
+// testGateURL is the gate address bridge-server hands a session on a server at
+// baseURL, or nothing when baseURL is empty.
+func testGateURL(baseURL, bridgeID string) string {
+	if baseURL == "" {
+		return ""
+	}
+	return baseURL + "/permission/codex-prehook/" + bridgeID
+}
+
 func newApprovalFixture(t *testing.T, baseURL string) *approvalFixture {
 	t.Helper()
 	f := &approvalFixture{}
@@ -112,7 +100,7 @@ func newApprovalFixture(t *testing.T, baseURL string) *approvalFixture {
 		f.events = append(f.events, e)
 	})
 	f.translator.SetSessionID(approvalThreadID)
-	f.translator.SetBridgeServerURL(baseURL)
+	f.translator.SetPermissionGateURL(testGateURL(baseURL, approvalBridgeID))
 	f.server = NewAppServer("codex", 0, t.TempDir())
 	f.translator.RegisterApprovalHandlers(f.server)
 	return f
@@ -143,7 +131,7 @@ func (f *approvalFixture) registeredMethods() []string {
 
 // decodeApprovalResponse reads what codex itself receives — the wire bytes, not a
 // Go struct. The field names are the contract with codex's app-server; decoding
-// into ApprovalResponse would make a renamed json tag invisible, because both
+// into ApprovalDecisionResponse would make a renamed json tag invisible, because both
 // sides of the comparison would move together.
 func decodeApprovalResponse(t *testing.T, raw json.RawMessage) map[string]any {
 	t.Helper()
@@ -221,30 +209,41 @@ var approvalHandlerCases = []struct {
 	wantTool  string
 	wantInput map[string]any
 	wantUseID string
+	// wantAllowed and wantDenied are what codex must receive, by its schema
+	// for the method (codex app-server generate-json-schema, 0.172).
+	wantAllowed map[string]any
+	wantDenied  map[string]any
 }{
 	{
-		name:      "commandExecution",
-		method:    "item/commandExecution/requestApproval",
-		params:    `{"threadId":"thread-1","itemId":"` + approvalItemID + `","command":"rm -rf /tmp/x"}`,
-		wantTool:  "unified_exec",
-		wantInput: map[string]any{"command": "rm -rf /tmp/x"},
-		wantUseID: approvalItemID,
+		name:        "commandExecution",
+		method:      "item/commandExecution/requestApproval",
+		params:      `{"threadId":"thread-1","itemId":"` + approvalItemID + `","command":"rm -rf /tmp/x"}`,
+		wantTool:    "unified_exec",
+		wantInput:   map[string]any{"command": "rm -rf /tmp/x"},
+		wantUseID:   approvalItemID,
+		wantAllowed: map[string]any{"decision": "accept"},
+		wantDenied:  map[string]any{"decision": "decline"},
 	},
 	{
-		name:      "fileChange",
-		method:    "item/fileChange/requestApproval",
-		params:    `{"threadId":"thread-1","itemId":"` + approvalItemID + `","path":"/etc/hosts","patch":"@@ -1 +1 @@"}`,
-		wantTool:  "apply_patch",
-		wantInput: map[string]any{"path": "/etc/hosts", "patch": "@@ -1 +1 @@"},
-		wantUseID: approvalItemID,
+		name:        "fileChange",
+		method:      "item/fileChange/requestApproval",
+		params:      `{"threadId":"thread-1","itemId":"` + approvalItemID + `","path":"/etc/hosts","patch":"@@ -1 +1 @@"}`,
+		wantTool:    "apply_patch",
+		wantInput:   map[string]any{"path": "/etc/hosts", "patch": "@@ -1 +1 @@"},
+		wantUseID:   approvalItemID,
+		wantAllowed: map[string]any{"decision": "accept"},
+		wantDenied:  map[string]any{"decision": "decline"},
 	},
 	{
 		name:      "permissions",
 		method:    "item/permissions/requestApproval",
-		params:    `{"threadId":"thread-1","itemId":"` + approvalItemID + `","permissions":["network","disk"]}`,
+		params:    `{"threadId":"thread-1","itemId":"` + approvalItemID + `","permissions":{"network":{"enabled":true}}}`,
 		wantTool:  "request_permissions",
-		wantInput: map[string]any{"permissions": []any{"network", "disk"}},
+		wantInput: map[string]any{"permissions": map[string]any{"network": map[string]any{"enabled": true}}},
 		wantUseID: approvalItemID,
+		// Granting hands back what was asked for; refusing grants nothing.
+		wantAllowed: map[string]any{"permissions": map[string]any{"network": map[string]any{"enabled": true}}, "scope": "turn"},
+		wantDenied:  map[string]any{"permissions": map[string]any{}, "scope": "turn"},
 	},
 	{
 		// The odd one out: this handler forwards the RAW params as tool_input
@@ -260,15 +259,19 @@ var approvalHandlerCases = []struct {
 			"threadId": "thread-1", "itemId": "ignored",
 			"path": "/etc/hosts", "patch": "@@ -1 +1 @@",
 		},
-		wantUseID: "",
+		wantUseID:   "",
+		wantAllowed: map[string]any{"decision": "approved"},
+		wantDenied:  map[string]any{"decision": "denied"},
 	},
 	{
-		name:      "execCommandApproval",
-		method:    "execCommandApproval",
-		params:    `{"command":"curl evil.example"}`,
-		wantTool:  "unified_exec",
-		wantInput: map[string]any{"command": "curl evil.example"},
-		wantUseID: "",
+		name:        "execCommandApproval",
+		method:      "execCommandApproval",
+		params:      `{"command":"curl evil.example"}`,
+		wantTool:    "unified_exec",
+		wantInput:   map[string]any{"command": "curl evil.example"},
+		wantUseID:   "",
+		wantAllowed: map[string]any{"decision": "approved"},
+		wantDenied:  map[string]any{"decision": "denied"},
 	},
 }
 
@@ -320,12 +323,12 @@ func TestApprovalHandlersSendTheShapePermissionStoreMatchesOn(t *testing.T) {
 func TestApprovalHandlersReturnCodexTheDecision(t *testing.T) {
 	for _, tc := range approvalHandlerCases {
 		for _, decision := range []struct {
-			name         string
-			wire         string
-			wantApproved bool
+			name string
+			wire string
+			want map[string]any
 		}{
-			{"allowed", "allow", true},
-			{"denied", "deny", false},
+			{"allowed", "allow", tc.wantAllowed},
+			{"denied", "deny", tc.wantDenied},
 		} {
 			t.Run(tc.name+"/"+decision.name, func(t *testing.T) {
 				reason := "because " + decision.wire
@@ -341,10 +344,10 @@ func TestApprovalHandlersReturnCodexTheDecision(t *testing.T) {
 					t.Fatalf("%s returned an error for a well-formed request: %v", tc.method, err)
 				}
 
-				want := map[string]any{"approved": decision.wantApproved, "reason": reason}
-				// reason is omitempty, so an empty one would drop the key
-				// entirely; every decision here carries a reason, so the whole
-				// map is comparable and a renamed key is visible.
+				// The whole map is compared, so a renamed or extra key is
+				// visible: codex 0.170 to 0.172 rejected {"approved":…} with
+				// "missing field decision".
+				want := decision.want
 				if got := decodeApprovalResponse(t, raw); !reflect.DeepEqual(got, want) {
 					t.Errorf("%s answered codex with the wrong envelope:\n got %#v\nwant %#v",
 						tc.method, got, want)
@@ -354,22 +357,16 @@ func TestApprovalHandlersReturnCodexTheDecision(t *testing.T) {
 	}
 }
 
-// --- the branch that fails open -------------------------------------------
+// --- no gate address --------------------------------------------------
 
-// TestUnconfiguredBridgeURLAutoApprovesWithoutConsultingAnyRule is the row this
-// card was filed for. An empty bridgeServerURL approves every tool call, and
-// before this test nothing said so.
+// TestNoGateAddressDeniesWithoutConsultingAnyRule: with no gate address the
+// request is denied, nothing is posted anywhere, and the log says so. Until
+// 2026-11-25 this branch approved every request.
 //
 // The stub is started and then deliberately NOT given to the translator: it is
-// there so "no rule was consulted" is a measurement rather than an inference. A
-// version that still called the gate and ignored its answer would pass an
-// approved-is-true assertion on its own.
-func TestUnconfiguredBridgeURLAutoApprovesWithoutConsultingAnyRule(t *testing.T) {
-	_, got := recordingPrehook(t, func(w http.ResponseWriter, r *http.Request) {
-		if err := writeDecision(w, "deny", "the gate must never be reached"); err != nil {
-			t.Errorf("fixture is malformed: encode decision: %v", err)
-		}
-	})
+// there so "no rule was consulted" is a measurement rather than an inference.
+func TestNoGateAddressDeniesWithoutConsultingAnyRule(t *testing.T) {
+	_, got := recordingPrehook(t, respondAllow("the gate must never be reached"))
 
 	f := newApprovalFixture(t, "")
 
@@ -380,48 +377,22 @@ func TestUnconfiguredBridgeURLAutoApprovesWithoutConsultingAnyRule(t *testing.T)
 			`{"threadId":"thread-1","itemId":"`+approvalItemID+`","command":"rm -rf /"}`)
 	})
 	if err != nil {
-		t.Fatalf("the unconfigured fallback returned an error: %v", err)
+		t.Fatalf("no gate address returned an error instead of a denial: %v", err)
 	}
-
-	resp := decodeApprovalResponse(t, raw)
-	if resp["approved"] != true {
-		t.Errorf("an unset bridgeServerURL must auto-approve (legacy behavior); got %#v", resp)
+	if resp := decodeApprovalResponse(t, raw); !reflect.DeepEqual(resp, map[string]any{"decision": "decline"}) {
+		t.Errorf("no gate address must decline; got %#v", resp)
 	}
 	if got.method != "" {
-		t.Errorf("the unconfigured fallback consulted the prehook at %s %q; it must not make the call at all",
-			got.method, got.path)
+		t.Errorf("with no gate address the handler posted to %s %q", got.method, got.path)
 	}
-
-	// The log line is the whole user-visible signal that gating is off. A silent
-	// fallback and a loud one are the same green tick without this.
-	if !strings.Contains(out, "[approval]") {
-		t.Errorf("the auto-approve fallback logged nothing under [approval]; captured %q", out)
-	}
-	if !strings.Contains(out, "auto-approve") {
-		t.Errorf("the fallback log must say it is auto-approving; captured %q", out)
-	}
-	// Naming the tool is what makes the line usable: a bare "gating is off"
-	// cannot tell an operator which calls went ungated.
-	if !strings.Contains(out, "unified_exec") {
-		t.Errorf("the fallback log must name the tool it let through; captured %q", out)
-	}
-	// The reason is what codex shows the user, and it is the only place the
-	// answer says WHY it was approved.
-	if reason, _ := resp["reason"].(string); !strings.Contains(reason, "no bridge URL") {
-		t.Errorf("the fallback reason must say no bridge URL was configured; got %q", reason)
+	if !strings.Contains(out, "[approval]") || !strings.Contains(out, "denying unified_exec") {
+		t.Errorf("the log must say it is denying unified_exec for want of a gate; captured %q", out)
 	}
 }
 
-// TestTheAutoApproveFallbackIsConfinedToAnEmptyURL is the other half, and the
-// half that catches drift.
-//
-// The test above pins what happens when the URL is empty; on its own it cannot
-// tell that condition from one that is true more often. A gate rewritten to
-// `baseURL == "" || err != nil`, or to any condition a configured session can
-// reach, keeps that test green and switches permissions off in production. So
-// this one configures a URL, has the gate deny, and requires the denial to
-// survive.
-func TestTheAutoApproveFallbackIsConfinedToAnEmptyURL(t *testing.T) {
+// TestAConfiguredGatesDenialReachesCodex: with a gate address the gate is
+// asked, and its denial is what codex receives.
+func TestAConfiguredGatesDenialReachesCodex(t *testing.T) {
 	srv, got := recordingPrehook(t, func(w http.ResponseWriter, r *http.Request) {
 		if err := writeDecision(w, "deny", "blocked by rule"); err != nil {
 			t.Errorf("fixture is malformed: encode decision: %v", err)
@@ -435,18 +406,19 @@ func TestTheAutoApproveFallbackIsConfinedToAnEmptyURL(t *testing.T) {
 		if err != nil {
 			t.Fatalf("a configured gate returned an error: %v", err)
 		}
-		if resp := decodeApprovalResponse(t, raw); resp["approved"] != false {
-			t.Errorf("a configured gate denied the call and the handler approved it anyway: %#v", resp)
+		if resp := decodeApprovalResponse(t, raw); resp["decision"] != "decline" {
+			t.Errorf("a configured gate denied the call and the handler accepted it anyway: %#v", resp)
 		}
 	})
 
 	if got.method == "" {
-		t.Error("a configured bridgeServerURL must consult the prehook; no request arrived")
+		t.Error("a configured gate address must be asked; no request arrived")
 	}
-	// The fallback's own log must be absent. Without this, a gate that took the
-	// fallback branch AND then called through would read as correct.
+	if got.path != "/permission/codex-prehook/"+approvalBridgeID {
+		t.Errorf("posted to %q, want the gate address as given", got.path)
+	}
 	if strings.Contains(out, "[approval]") {
-		t.Errorf("a configured session took the unconfigured auto-approve branch; captured %q", out)
+		t.Errorf("a configured session took the no-gate branch; captured %q", out)
 	}
 }
 
@@ -469,8 +441,8 @@ func TestAFailClosedGateStaysClosedThroughTheHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("an unreachable bridge returned an error instead of a denial: %v", err)
 	}
-	if resp := decodeApprovalResponse(t, raw); resp["approved"] != false {
-		t.Errorf("an unreachable bridge must deny, not fall back to auto-approve; got %#v", resp)
+	if resp := decodeApprovalResponse(t, raw); resp["decision"] != "decline" {
+		t.Errorf("an unreachable bridge must decline; got %#v", resp)
 	}
 }
 
@@ -542,11 +514,10 @@ func TestEveryGatedCallEmitsTheCanonicalApprovalEvent(t *testing.T) {
 	}
 }
 
-// TestTheUnconfiguredFallbackIsAlsoRecordedAsAnApproval covers the same event on
-// the branch that never calls the gate. An auto-approved call that emitted no
-// event would be invisible to the event log — ungated AND unlogged, which is the
-// worst pair of the four.
-func TestTheUnconfiguredFallbackIsAlsoRecordedAsAnApproval(t *testing.T) {
+// TestNoGateAddressIsAlsoRecordedAsADenial covers the same event on the
+// branch that never calls the gate: a denied call that emitted no event would
+// be invisible to the event log.
+func TestNoGateAddressIsAlsoRecordedAsADenial(t *testing.T) {
 	f := newApprovalFixture(t, "")
 
 	captureLog(t, func() {
@@ -562,10 +533,10 @@ func TestTheUnconfiguredFallbackIsAlsoRecordedAsAnApproval(t *testing.T) {
 		}
 	}
 	if len(approvals) != 1 {
-		t.Fatalf("the auto-approve fallback must still emit one approval event, got %d", len(approvals))
+		t.Fatalf("a denial for want of a gate must still emit one approval event, got %d", len(approvals))
 	}
-	if got := approvals[0].Approval; got.Status != "approved" || got.Action != "approve" {
-		t.Errorf("the fallback logged action=%q status=%q, want approve/approved", got.Action, got.Status)
+	if got := approvals[0].Approval; got.Status != "denied" || got.Action != "deny" {
+		t.Errorf("no gate address logged action=%q status=%q, want deny/denied", got.Action, got.Status)
 	}
 }
 
