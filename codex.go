@@ -127,6 +127,34 @@ func (c *Codex) ThreadCompactStart(ctx context.Context, params *ThreadCompactPar
 }
 
 // ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+// ConfigReadResult is the part of config/read that describes an explicit
+// automatic-compaction override. Codex does not expose its effective default,
+// so a nil limit must stay nil at the bridge boundary.
+type ConfigReadResult struct {
+	Config struct {
+		ModelAutoCompactTokenLimit      *int   `json:"modelAutoCompactTokenLimit"`
+		ModelAutoCompactTokenLimitScope string `json:"modelAutoCompactTokenLimitScope"`
+	} `json:"config"`
+}
+
+// autoCompactThresholdTokens returns only a total-context limit. A
+// body_after_prefix limit counts a different token domain from the context
+// ring, so placing its marker on that ring would be misleading.
+func (r ConfigReadResult) autoCompactThresholdTokens() int {
+	if r.Config.ModelAutoCompactTokenLimit == nil || r.Config.ModelAutoCompactTokenLimitScope != "total" {
+		return 0
+	}
+	return *r.Config.ModelAutoCompactTokenLimit
+}
+
+func (c *Codex) ConfigRead(ctx context.Context) (*ConfigReadResult, error) {
+	return callTyped[ConfigReadResult](c, ctx, "config/read", nil)
+}
+
+// ---------------------------------------------------------------------------
 // Turn control
 // ---------------------------------------------------------------------------
 

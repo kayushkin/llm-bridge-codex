@@ -25,7 +25,7 @@ type codexCallUsage struct {
 // InputTokens excludes the cached part, as in the Claude Code wrapper and in
 // this wrapper's -oneshot, so the cache is counted once, in CacheReadTokens.
 // ContextTokens is the last call's whole prompt, cached part included.
-func addCallToTurnUsage(turn *msg.TokenUsage, call codexCallUsage, contextLimit int) {
+func addCallToTurnUsage(turn *msg.TokenUsage, call codexCallUsage, contextLimit, autoCompactThresholdTokens int) {
 	turn.InputTokens += call.InputTokens - call.CachedInputTokens
 	turn.CacheReadTokens += call.CachedInputTokens
 	turn.OutputTokens += call.OutputTokens
@@ -34,5 +34,8 @@ func addCallToTurnUsage(turn *msg.TokenUsage, call codexCallUsage, contextLimit 
 	turn.ContextTokens = call.InputTokens
 	if contextLimit != 0 {
 		turn.ContextLimit = contextLimit
+	}
+	if autoCompactThresholdTokens != 0 {
+		turn.AutoCompactThresholdTokens = autoCompactThresholdTokens
 	}
 }

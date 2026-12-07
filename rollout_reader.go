@@ -186,7 +186,7 @@ func (r *rolloutReader) translateEventMsg(p rolloutPayload, ts time.Time) []msg.
 				CachedInputTokens:     last.CachedInputTokens,
 				OutputTokens:          last.OutputTokens,
 				ReasoningOutputTokens: last.ReasoningOutputTokens,
-			}, p.Info.ModelContextWindow)
+			}, p.Info.ModelContextWindow, 0)
 		}
 	case "task_complete":
 		e := msg.Event{Type: msg.EventResult, Result: &msg.ResultEvent{

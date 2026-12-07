@@ -36,15 +36,19 @@ type Translator struct {
 	permissionGateURL string
 
 	// Per-turn accumulators.
-	text           map[string]*strings.Builder // threadID → accumulated text
-	toolCalls      map[string]int              // threadID → tool count
-	usage          map[string]*msg.TokenUsage  // threadID → latest usage
-	model          string                      // current model (from thread info or turn completion)
-	finalAnswerIDs map[string]struct{}         // item IDs that are "final_answer" phase
-	startedTools   map[string]struct{}         // item IDs already emitted as tool_call
-	completedTools map[string]struct{}         // item IDs already emitted as tool_result
-	toolNames      map[string]string           // item ID → canonical name used by tool_call
-	toolOutput     map[string]*strings.Builder // item ID → output deltas retained until completion
+	text      map[string]*strings.Builder // threadID → accumulated text
+	toolCalls map[string]int              // threadID → tool count
+	usage     map[string]*msg.TokenUsage  // threadID → latest usage
+	// autoCompactThresholdTokens carries Codex's explicit total-context
+	// override for each thread. No map entry means Codex reported no usable
+	// threshold, including its undocumented internal default.
+	autoCompactThresholdTokens map[string]int              // threadID → explicit total-context limit
+	model                      string                      // current model (from thread info or turn completion)
+	finalAnswerIDs             map[string]struct{}         // item IDs that are "final_answer" phase
+	startedTools               map[string]struct{}         // item IDs already emitted as tool_call
+	completedTools             map[string]struct{}         // item IDs already emitted as tool_result
+	toolNames                  map[string]string           // item ID → canonical name used by tool_call
+	toolOutput                 map[string]*strings.Builder // item ID → output deltas retained until completion
 	// subagentActivities holds the subAgentActivity item IDs already
 	// reported. Codex sends each such item twice, on item/started and on
 	// item/completed, with the same contents.
@@ -61,18 +65,19 @@ func (t *Translator) SetPermissionGateURL(url string) {
 
 func NewTranslator(sessionID, clientID string, emit func(msg.Event)) *Translator {
 	return &Translator{
-		sessionID:      sessionID,
-		bridgeID:       sessionID,
-		clientID:       clientID,
-		emit:           emit,
-		text:           make(map[string]*strings.Builder),
-		toolCalls:      make(map[string]int),
-		usage:          make(map[string]*msg.TokenUsage),
-		finalAnswerIDs: make(map[string]struct{}),
-		startedTools:   make(map[string]struct{}),
-		completedTools: make(map[string]struct{}),
-		toolNames:      make(map[string]string),
-		toolOutput:     make(map[string]*strings.Builder),
+		sessionID:                  sessionID,
+		bridgeID:                   sessionID,
+		clientID:                   clientID,
+		emit:                       emit,
+		text:                       make(map[string]*strings.Builder),
+		toolCalls:                  make(map[string]int),
+		usage:                      make(map[string]*msg.TokenUsage),
+		autoCompactThresholdTokens: make(map[string]int),
+		finalAnswerIDs:             make(map[string]struct{}),
+		startedTools:               make(map[string]struct{}),
+		completedTools:             make(map[string]struct{}),
+		toolNames:                  make(map[string]string),
+		toolOutput:                 make(map[string]*strings.Builder),
 
 		subagentActivities: make(map[string]struct{}),
 	}
@@ -85,6 +90,19 @@ func (t *Translator) SetSessionID(id string) {
 	defer t.mu.Unlock()
 	t.sessionID = id
 	t.threadID = id
+}
+
+// SetAutoCompactThresholdTokens records the app-server's explicit total
+// context limit for a thread. A zero value clears the marker rather than
+// claiming a limit Codex did not provide.
+func (t *Translator) SetAutoCompactThresholdTokens(threadID string, limit int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if limit == 0 {
+		delete(t.autoCompactThresholdTokens, threadID)
+		return
+	}
+	t.autoCompactThresholdTokens[threadID] = limit
 }
 
 // onThisThread registers h for a notification method, and drops each
@@ -486,7 +504,7 @@ func (t *Translator) addCallUsage(threadID string, call codexCallUsage, contextL
 		turn = &msg.TokenUsage{}
 		t.usage[threadID] = turn
 	}
-	addCallToTurnUsage(turn, call, contextLimit)
+	addCallToTurnUsage(turn, call, contextLimit, t.autoCompactThresholdTokens[threadID])
 }
 
 func (t *Translator) getUsage(threadID string) msg.TokenUsage {

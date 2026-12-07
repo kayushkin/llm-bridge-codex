@@ -104,3 +104,58 @@ func TestATurnsUsageFromARolloutIsEveryCallOfTheTurn(t *testing.T) {
 	}
 	wantThreeCallTurn(t, result.Usage)
 }
+
+func TestAutoCompactThresholdUsesOnlyAnExplicitTotalContextOverride(t *testing.T) {
+	for name, testCase := range map[string]struct {
+		response string
+		want     int
+	}{
+		"total":             {response: `{"config":{"modelAutoCompactTokenLimit":180000,"modelAutoCompactTokenLimitScope":"total"}}`, want: 180000},
+		"body after prefix": {response: `{"config":{"modelAutoCompactTokenLimit":180000,"modelAutoCompactTokenLimitScope":"body_after_prefix"}}`},
+		"no override":       {response: `{"config":{"modelAutoCompactTokenLimit":null,"modelAutoCompactTokenLimitScope":"total"}}`},
+		"unknown scope":     {response: `{"config":{"modelAutoCompactTokenLimit":180000,"modelAutoCompactTokenLimitScope":"future_scope"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := ConfigReadResult{}
+			if err := json.Unmarshal([]byte(testCase.response), &config); err != nil {
+				t.Fatalf("unmarshal config/read response: %v", err)
+			}
+			if got := config.autoCompactThresholdTokens(); got != testCase.want {
+				t.Fatalf("autoCompactThresholdTokens() = %d, want %d", got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestTranslatorAddsAnExplicitAutoCompactThresholdToEveryTurn(t *testing.T) {
+	var results []*msg.ResultEvent
+	translator := NewTranslator("br_test", "req_test", func(event msg.Event) {
+		if event.Type == msg.EventResult {
+			results = append(results, event.Result)
+		}
+	})
+	translator.SetSessionID("thread-1")
+	translator.SetAutoCompactThresholdTokens("thread-1", 180000)
+	server := NewAppServer("", 0, "")
+	translator.RegisterHandlers(server)
+
+	usage := json.RawMessage(`{"threadId":"thread-1","turnId":"turn-1","tokenUsage":{"last":{"inputTokens":120,"cachedInputTokens":20,"outputTokens":4},"modelContextWindow":258400}}`)
+	server.notifHandlers["thread/tokenUsage/updated"]("", usage)
+	server.notifHandlers["turn/completed"]("", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`))
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want 1", len(results))
+	}
+	if got := results[0].Usage.AutoCompactThresholdTokens; got != 180000 {
+		t.Fatalf("AutoCompactThresholdTokens = %d, want 180000", got)
+	}
+
+	usage = json.RawMessage(`{"threadId":"thread-1","turnId":"turn-2","tokenUsage":{"last":{"inputTokens":80,"outputTokens":3},"modelContextWindow":258400}}`)
+	server.notifHandlers["thread/tokenUsage/updated"]("", usage)
+	server.notifHandlers["turn/completed"]("", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-2","status":"completed"}}`))
+	if len(results) != 2 {
+		t.Fatalf("results = %d, want 2", len(results))
+	}
+	if got := results[1].Usage.AutoCompactThresholdTokens; got != 180000 {
+		t.Fatalf("second turn AutoCompactThresholdTokens = %d, want 180000", got)
+	}
+}

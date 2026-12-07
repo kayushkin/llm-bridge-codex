@@ -574,6 +574,9 @@ func (b *Bridge) HandleStart(ctx context.Context, params StartParams) error {
 		b.trans.SetSessionID(b.threadID)
 		log.Printf("[bridge] started thread %s", b.threadID)
 	}
+	if err := b.setAutoCompactThreshold(ctx); err != nil {
+		return err
+	}
 
 	if params.Prompt == "" {
 		return nil
@@ -694,6 +697,9 @@ func (b *Bridge) HandleResumeThread(ctx context.Context, params StartParams) (re
 	b.threadID = newID
 	b.trans.SetSessionID(b.threadID)
 	log.Printf("[bridge] resumed thread %s (parent %s)", b.threadID, parent)
+	if err := b.setAutoCompactThreshold(ctx); err != nil {
+		return err
+	}
 	// Resuming opens the thread and waits, as Claude Code's resume does. It
 	// used to start a "Continue where you left off." turn every time, so
 	// every respawn of a finished conversation — a mode switch back from
@@ -705,6 +711,19 @@ func (b *Bridge) HandleResumeThread(ctx context.Context, params StartParams) (re
 		return nil
 	}
 	return b.startTurn(ctx, params.Prompt)
+}
+
+// setAutoCompactThreshold reads configuration once after Codex creates a
+// thread. Codex reports an explicit override but not its internal default.
+// The translator therefore receives only a total-context override; a
+// body_after_prefix limit cannot be drawn on the whole-context ring.
+func (b *Bridge) setAutoCompactThreshold(ctx context.Context) error {
+	config, err := b.codex.ConfigRead(ctx)
+	if err != nil {
+		return fmt.Errorf("config/read for auto-compact threshold: %w", err)
+	}
+	b.trans.SetAutoCompactThresholdTokens(b.threadID, config.autoCompactThresholdTokens())
+	return nil
 }
 
 // closeCodexHoldingThread stops the codex that has the thread open, so this
