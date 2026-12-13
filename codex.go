@@ -200,29 +200,29 @@ func (c *Codex) TurnInterrupt(ctx context.Context, params *TurnInterruptParams) 
 // Account / auth
 // ---------------------------------------------------------------------------
 
+// AccountReadParams is account/read's request. RefreshToken asks codex to
+// refresh its stored login before it answers.
 type AccountReadParams struct {
 	RefreshToken bool `json:"refreshToken,omitempty"`
 }
 
-type AccountInfo struct {
-	Email    string `json:"email,omitempty"`
-	Plan     string `json:"plan,omitempty"`
-	AuthMode string `json:"authMode,omitempty"`
+// AccountReadResult is account/read's answer (GetAccountResponse in codex's
+// app-server schema): the account codex's own stored login names, null when it
+// has none, and whether the configured model provider needs an OpenAI login.
+type AccountReadResult struct {
+	Account            *CodexAccount `json:"account"`
+	RequiresOpenaiAuth bool          `json:"requiresOpenaiAuth"`
 }
 
-func (c *Codex) AccountRead(ctx context.Context, params *AccountReadParams) (*AccountInfo, error) {
-	return callTyped[AccountInfo](c, ctx, "account/read", params)
+// CodexAccount is the part of codex's account this reads: its type ("apiKey",
+// "chatgpt" or "amazonBedrock") and, for "chatgpt", the plan.
+type CodexAccount struct {
+	Type     string `json:"type"`
+	PlanType string `json:"planType,omitempty"`
 }
 
-type AccountLoginTokensParams struct {
-	Type             string `json:"type"`
-	AccessToken      string `json:"accessToken"`
-	ChatGPTAccountID string `json:"chatgptAccountId,omitempty"`
-	ChatGPTPlanType  string `json:"chatgptPlanType,omitempty"`
-}
-
-func (c *Codex) AccountLoginStart(ctx context.Context, params any) (json.RawMessage, error) {
-	return c.call(ctx, "account/login/start", params)
+func (c *Codex) AccountRead(ctx context.Context, params *AccountReadParams) (*AccountReadResult, error) {
+	return callTyped[AccountReadResult](c, ctx, "account/read", params)
 }
 
 // ---------------------------------------------------------------------------

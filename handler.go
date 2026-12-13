@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -170,9 +169,12 @@ func (b *Bridge) ensureAppServer(ctx context.Context) error {
 		return fmt.Errorf("permission gate: %w", err)
 	}
 
-	// Try to authenticate from stored tokens.
-	if err := b.initAuth(ctx); err != nil {
-		log.Printf("[bridge] auth init: %v (continuing without auth)", err)
+	// codex runs on its own stored login, which it refreshes itself. A
+	// machine with none fails here rather than at the session's first turn.
+	if err := b.requireCodexSignedIn(ctx); err != nil {
+		b.app.Kill()
+		b.codex = nil
+		return err
 	}
 
 	return nil
@@ -248,43 +250,30 @@ func sortStringsForOrder(s []string) {
 	}
 }
 
-func (b *Bridge) initAuth(ctx context.Context) error {
-	authPath := filepath.Join(os.Getenv("HOME"), ".codex", "auth.json")
-	data, err := os.ReadFile(authPath)
+// requireCodexSignedIn asks codex which account its own login
+// ($CODEX_HOME/auth.json) names, and refuses the session when the configured
+// provider needs an OpenAI login and codex has none.
+//
+// Until 2026-12-12 this was initAuth. It read auth.json and handed the access
+// token back to codex as a "chatgptAuthTokens" login, a type codex's schema
+// marks for OpenAI's internal use only, with the plan hardcoded as "plus". That
+// left codex holding tokens the client must refresh, while this bridge refuses
+// every account/chatgptAuthTokens/refresh request, and it told codex the wrong
+// plan. Its read-back used the wrong field names, so it logged "plan= auth="
+// on every start, and any failure was logged and ignored.
+func (b *Bridge) requireCodexSignedIn(ctx context.Context) error {
+	answer, err := b.codex.AccountRead(ctx, &AccountReadParams{})
 	if err != nil {
-		return err
+		return fmt.Errorf("ask codex which account it is signed in to: %w", err)
 	}
-
-	var authFile struct {
-		AuthMode string `json:"auth_mode"`
-		Tokens   struct {
-			AccessToken  string `json:"access_token"`
-			RefreshToken string `json:"refresh_token"`
-			AccountID    string `json:"account_id"`
-		} `json:"tokens"`
-	}
-	if err := json.Unmarshal(data, &authFile); err != nil {
-		return err
-	}
-
-	if authFile.AuthMode == "chatgpt" && authFile.Tokens.AccessToken != "" {
-		_, err := b.codex.AccountLoginStart(ctx, &AccountLoginTokensParams{
-			Type:             "chatgptAuthTokens",
-			AccessToken:      authFile.Tokens.AccessToken,
-			ChatGPTAccountID: authFile.Tokens.AccountID,
-			ChatGPTPlanType:  "plus",
-		})
-		if err != nil {
-			return err
+	if answer.Account == nil {
+		if answer.RequiresOpenaiAuth {
+			return fmt.Errorf("codex is not signed in on this machine: run `codex login` as this user")
 		}
-
-		acct, err := b.codex.AccountRead(ctx, &AccountReadParams{})
-		if err != nil {
-			return err
-		}
-		log.Printf("[bridge] authenticated: plan=%s auth=%s email=%s", acct.Plan, acct.AuthMode, acct.Email)
+		log.Printf("[bridge] codex's configured provider needs no OpenAI login")
+		return nil
 	}
-
+	log.Printf("[bridge] codex is signed in: account type %s, plan %s", answer.Account.Type, answer.Account.PlanType)
 	return nil
 }
 
