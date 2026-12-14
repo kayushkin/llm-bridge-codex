@@ -586,6 +586,11 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 			OutputTokens:          last.OutputTokens,
 			ReasoningOutputTokens: last.ReasoningOutputTokens,
 		}, n.TokenUsage.ModelContextWindow)
+		// Publish the call before the next tool starts so a budget can stop the turn.
+		event := t.event(msg.EventAPICall)
+		event.APICall = &msg.APICallEvent{Model: t.model, InputTokens: last.InputTokens - last.CachedInputTokens,
+			CacheReadTokens: last.CachedInputTokens, OutputTokens: last.OutputTokens}
+		t.emit(event)
 	})
 
 	t.onThisThread(srv, "turn/completed", func(_ string, params json.RawMessage) {

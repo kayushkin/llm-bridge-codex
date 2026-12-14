@@ -37,8 +37,12 @@ func wantThreeCallTurn(t *testing.T, usage msg.TokenUsage) {
 }
 
 func TestATurnsUsageFromTheAppServerIsEveryCallOfTheTurn(t *testing.T) {
+	var calls []*msg.APICallEvent
 	var results []*msg.ResultEvent
 	translator := NewTranslator("br_test", "req_test", func(event msg.Event) {
+		if event.Type == msg.EventAPICall {
+			calls = append(calls, event.APICall)
+		}
 		if event.Type == msg.EventResult {
 			results = append(results, event.Result)
 		}
@@ -57,8 +61,11 @@ func TestATurnsUsageFromTheAppServerIsEveryCallOfTheTurn(t *testing.T) {
 		})
 		server.notifHandlers["thread/tokenUsage/updated"]("", params)
 	}
-	for _, call := range threeCalls {
+	for index, call := range threeCalls {
 		send(call)
+		if len(calls) != index+1 || calls[index].InputTokens != call.InputTokens-call.CachedInputTokens || calls[index].CacheReadTokens != call.CachedInputTokens || calls[index].OutputTokens != call.OutputTokens {
+			t.Fatalf("live usage for call %d: %+v", index, calls)
+		}
 	}
 	server.notifHandlers["turn/completed"]("", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`))
 	if len(results) != 1 {
