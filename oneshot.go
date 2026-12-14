@@ -130,6 +130,14 @@ func runOneShot() int {
 	for _, feature := range oneShotDisabledFeatures {
 		args = append(args, "--disable", feature)
 	}
+	if request.Effort != "" {
+		encoded, err := json.Marshal(request.Effort)
+		if err != nil {
+			writeOneShotError(err.Error())
+			return 1
+		}
+		args = append(args, "-c", "model_reasoning_effort="+string(encoded))
+	}
 	if request.SystemPrompt != "" {
 		encoded, _ := json.Marshal(request.SystemPrompt)
 		args = append(args, "-c", "developer_instructions="+string(encoded))
