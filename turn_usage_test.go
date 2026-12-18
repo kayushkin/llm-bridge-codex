@@ -61,6 +61,7 @@ func TestATurnsUsageFromTheAppServerIsEveryCallOfTheTurn(t *testing.T) {
 		})
 		server.notifHandlers["thread/tokenUsage/updated"]("", params)
 	}
+	startUsageTurn(server, "thread-1")
 	for index, call := range threeCalls {
 		send(call)
 		if len(calls) != index+1 || calls[index].InputTokens != call.InputTokens-call.CachedInputTokens || calls[index].CacheReadTokens != call.CachedInputTokens || calls[index].OutputTokens != call.OutputTokens {
@@ -74,6 +75,7 @@ func TestATurnsUsageFromTheAppServerIsEveryCallOfTheTurn(t *testing.T) {
 	wantThreeCallTurn(t, results[0].Usage)
 
 	// The next turn starts from nothing, not from this turn's sum.
+	startUsageTurn(server, "thread-1")
 	send(threeCalls[2])
 	server.notifHandlers["turn/completed"]("", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-2","status":"completed"}}`))
 	if len(results) != 2 || results[1].Usage.OutputTokens != 58 {
@@ -147,6 +149,7 @@ func TestTranslatorAddsAnExplicitAutoCompactThresholdToEveryTurn(t *testing.T) {
 	translator.RegisterHandlers(server)
 
 	usage := json.RawMessage(`{"threadId":"thread-1","turnId":"turn-1","tokenUsage":{"last":{"inputTokens":120,"cachedInputTokens":20,"outputTokens":4},"modelContextWindow":258400}}`)
+	startUsageTurn(server, "thread-1")
 	server.notifHandlers["thread/tokenUsage/updated"]("", usage)
 	server.notifHandlers["turn/completed"]("", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`))
 	if len(results) != 1 {
@@ -157,6 +160,7 @@ func TestTranslatorAddsAnExplicitAutoCompactThresholdToEveryTurn(t *testing.T) {
 	}
 
 	usage = json.RawMessage(`{"threadId":"thread-1","turnId":"turn-2","tokenUsage":{"last":{"inputTokens":80,"outputTokens":3},"modelContextWindow":258400}}`)
+	startUsageTurn(server, "thread-1")
 	server.notifHandlers["thread/tokenUsage/updated"]("", usage)
 	server.notifHandlers["turn/completed"]("", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-2","status":"completed"}}`))
 	if len(results) != 2 {
@@ -188,6 +192,7 @@ func TestCallAndResultUseTheThreadModelAndFollowReroutes(t *testing.T) {
 	if handler := server.notifHandlers["thread/started"]; handler != nil {
 		handler("", json.RawMessage(`{"thread":{"id":"parent","modelProvider":"provider"}}`))
 	}
+	startUsageTurn(server, "parent")
 	sendUsage := func() {
 		server.notifHandlers["thread/tokenUsage/updated"]("", json.RawMessage(`{"threadId":"parent","tokenUsage":{"last":{"inputTokens":10}}}`))
 	}
@@ -198,5 +203,36 @@ func TestCallAndResultUseTheThreadModelAndFollowReroutes(t *testing.T) {
 	server.notifHandlers["turn/completed"]("", json.RawMessage(`{"threadId":"parent","turn":{"id":"turn"}}`))
 	if strings.Join(models, ",") != "first,second,second" {
 		t.Fatalf("call and result models = %v", models)
+	}
+}
+
+func startUsageTurn(server *AppServer, threadID string) {
+	server.notifHandlers["turn/started"]("", json.RawMessage(`{"threadId":"`+threadID+`","turn":{"id":"turn"}}`))
+}
+
+func TestResumingAndRepeatedNotificationsDoNotBillTheSameCallAgain(t *testing.T) {
+	calls := 0
+	var usage msg.TokenUsage
+	translator := NewTranslator("br_test", "request", func(event msg.Event) {
+		if event.APICall != nil {
+			calls++
+		}
+		if event.Result != nil {
+			usage = event.Result.Usage
+		}
+	})
+	server := NewAppServer("", 0, "")
+	translator.RegisterHandlers(server)
+	sendUsage := server.notifHandlers["thread/tokenUsage/updated"]
+	sendUsage("", json.RawMessage(`{"threadId":"thread","tokenUsage":{"total":{"totalTokens":100},"last":{"inputTokens":100}}}`))
+	translator.SetSessionID("thread")
+	startUsageTurn(server, "thread")
+	next := json.RawMessage(`{"threadId":"thread","tokenUsage":{"total":{"totalTokens":108},"last":{"inputTokens":6,"outputTokens":2}}}`)
+	sendUsage("", next)
+	sendUsage("", next)
+	sendUsage("", json.RawMessage(`{"threadId":"thread","tokenUsage":{"total":{"totalTokens":116},"last":{"inputTokens":6,"outputTokens":2}}}`))
+	server.notifHandlers["turn/completed"]("", json.RawMessage(`{"threadId":"thread","turn":{"id":"turn"}}`))
+	if calls != 2 || usage.TotalTokens != 16 {
+		t.Fatalf("got %d calls and %d tokens", calls, usage.TotalTokens)
 	}
 }

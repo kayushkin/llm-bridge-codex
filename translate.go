@@ -35,6 +35,11 @@ type Translator struct {
 	// request there. Set via SetPermissionGateURL after construction.
 	permissionGateURL string
 
+	// A resume replays the previous call before the first turn starts.
+	// Codex can also repeat a token notification within a turn.
+	turnStarted     bool
+	lastTotalTokens int
+
 	// Per-turn accumulators.
 	text      map[string]*strings.Builder // threadID → accumulated text
 	toolCalls map[string]int              // threadID → tool count
@@ -264,6 +269,7 @@ func (t *Translator) resetTurn(threadID string) {
 	delete(t.text, threadID)
 	delete(t.toolCalls, threadID)
 	delete(t.usage, threadID)
+	t.turnStarted = false
 	t.finalAnswerIDs = make(map[string]struct{})
 	t.startedTools = make(map[string]struct{})
 	t.completedTools = make(map[string]struct{})
@@ -494,17 +500,21 @@ func itemToolResult(item CodexItem, streamedOutput string) (string, string, bool
 	}
 }
 
-// addCallUsage adds one model call to the thread's current turn; resetTurn
-// clears it when the turn's result has been sent.
-func (t *Translator) addCallUsage(threadID string, call codexCallUsage, contextLimit int) {
+// recordNewCall rejects a replay before it can reach either cost or usage.
+func (t *Translator) recordNewCall(threadID string, call codexCallUsage, contextLimit, totalTokens int) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !t.turnStarted || (totalTokens > 0 && totalTokens == t.lastTotalTokens) || (call.InputTokens == 0 && call.OutputTokens == 0) {
+		return false
+	}
+	t.lastTotalTokens = totalTokens
 	turn := t.usage[threadID]
 	if turn == nil {
 		turn = &msg.TokenUsage{}
 		t.usage[threadID] = turn
 	}
 	addCallToTurnUsage(turn, call, contextLimit, t.autoCompactThresholdTokens[threadID])
+	return true
 }
 
 func (t *Translator) getUsage(threadID string) msg.TokenUsage {
@@ -563,9 +573,9 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
 		}
-		_ = n
-		// Turn-start state is derived centrally by llm-bridge-server
-		// from EventUserMessage; no EventSessionState emission here.
+		t.mu.Lock()
+		t.turnStarted = true
+		t.mu.Unlock()
 	})
 
 	// Token usage is reported separately before turn/completed.
@@ -575,12 +585,14 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 			return
 		}
 		last := n.TokenUsage.Last
-		t.addCallUsage(n.ThreadID, codexCallUsage{
+		if !t.recordNewCall(n.ThreadID, codexCallUsage{
 			InputTokens:           last.InputTokens,
 			CachedInputTokens:     last.CachedInputTokens,
 			OutputTokens:          last.OutputTokens,
 			ReasoningOutputTokens: last.ReasoningOutputTokens,
-		}, n.TokenUsage.ModelContextWindow)
+		}, n.TokenUsage.ModelContextWindow, n.TokenUsage.Total.TotalTokens) {
+			return
+		}
 		// Publish the call before the next tool starts so a budget can stop the turn.
 		event := t.event(msg.EventAPICall)
 		event.APICall = &msg.APICallEvent{Model: t.currentModel(), InputTokens: last.InputTokens - last.CachedInputTokens,
