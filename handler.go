@@ -534,6 +534,7 @@ func (b *Bridge) HandleStart(ctx context.Context, params StartParams) error {
 			if err != nil {
 				return "", fmt.Errorf("thread/fork: %w", err)
 			}
+			b.trans.setModel(result.Model)
 			return result.GetThreadID(), nil
 		})
 		if err != nil {
@@ -554,6 +555,7 @@ func (b *Bridge) HandleStart(ctx context.Context, params StartParams) error {
 			if err != nil {
 				return "", fmt.Errorf("thread/start: %w", err)
 			}
+			b.trans.setModel(result.Model)
 			return result.GetThreadID(), nil
 		})
 		if err != nil {
@@ -678,6 +680,7 @@ func (b *Bridge) HandleResumeThread(ctx context.Context, params StartParams) (re
 		if err != nil {
 			return "", fmt.Errorf("thread/resume: %w", err)
 		}
+		b.trans.setModel(result.Model)
 		return result.GetThreadID(), nil
 	})
 	if err != nil {
@@ -858,6 +861,10 @@ func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 	default:
 	}
 
+	// A turn can override the model Codex selected when it opened the thread.
+	if b.cfg.CodexModel != "" {
+		b.trans.setModel(b.cfg.CodexModel)
+	}
 	b.activityClock.recordActivity()
 	if err := b.codex.TurnStart(ctx, &TurnStartParams{
 		ThreadID:       b.threadID,

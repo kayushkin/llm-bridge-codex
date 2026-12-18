@@ -166,3 +166,37 @@ func TestTranslatorAddsAnExplicitAutoCompactThresholdToEveryTurn(t *testing.T) {
 		t.Fatalf("second turn AutoCompactThresholdTokens = %d, want 180000", got)
 	}
 }
+
+func TestCallAndResultUseTheThreadModelAndFollowReroutes(t *testing.T) {
+	var opened ThreadOpenResult
+	if err := json.Unmarshal([]byte(`{"thread":{"id":"parent","modelProvider":"provider"},"model":"first"}`), &opened); err != nil {
+		t.Fatal(err)
+	}
+	var models []string
+	translator := NewTranslator("br_test", "req_test", func(event msg.Event) {
+		if event.APICall != nil {
+			models = append(models, event.APICall.Model)
+		}
+		if event.Result != nil {
+			models = append(models, event.Result.Model)
+		}
+	})
+	server := NewAppServer("", 0, "")
+	translator.RegisterHandlers(server)
+	translator.SetSessionID(opened.GetThreadID())
+	translator.setModel(opened.Model)
+	if handler := server.notifHandlers["thread/started"]; handler != nil {
+		handler("", json.RawMessage(`{"thread":{"id":"parent","modelProvider":"provider"}}`))
+	}
+	sendUsage := func() {
+		server.notifHandlers["thread/tokenUsage/updated"]("", json.RawMessage(`{"threadId":"parent","tokenUsage":{"last":{"inputTokens":10}}}`))
+	}
+	sendUsage()
+	server.notifHandlers["model/rerouted"]("", json.RawMessage(`{"threadId":"parent","fromModel":"first","toModel":"second"}`))
+	server.notifHandlers["model/rerouted"]("", json.RawMessage(`{"threadId":"child","toModel":"other"}`))
+	sendUsage()
+	server.notifHandlers["turn/completed"]("", json.RawMessage(`{"threadId":"parent","turn":{"id":"turn"}}`))
+	if strings.Join(models, ",") != "first,second,second" {
+		t.Fatalf("call and result models = %v", models)
+	}
+}

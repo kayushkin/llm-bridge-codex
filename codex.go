@@ -54,22 +54,23 @@ type ThreadStartParams struct {
 	Ephemeral             *bool  `json:"ephemeral,omitempty"`
 }
 
-type ThreadStartResult struct {
+type ThreadOpenResult struct {
+	Model    string `json:"model"`
 	ThreadID string `json:"threadId,omitempty"`
 	Thread   struct {
 		ID string `json:"id"`
 	} `json:"thread,omitempty"`
 }
 
-func (r *ThreadStartResult) GetThreadID() string {
+func (r *ThreadOpenResult) GetThreadID() string {
 	if r.ThreadID != "" {
 		return r.ThreadID
 	}
 	return r.Thread.ID
 }
 
-func (c *Codex) ThreadStart(ctx context.Context, params *ThreadStartParams) (*ThreadStartResult, error) {
-	return callTyped[ThreadStartResult](c, ctx, "thread/start", params)
+func (c *Codex) ThreadStart(ctx context.Context, params *ThreadStartParams) (*ThreadOpenResult, error) {
+	return callTyped[ThreadOpenResult](c, ctx, "thread/start", params)
 }
 
 type ThreadResumeParams struct {
@@ -77,44 +78,16 @@ type ThreadResumeParams struct {
 	ThreadPath string `json:"threadPath,omitempty"`
 }
 
-type ThreadResumeResult struct {
-	ThreadID string `json:"threadId,omitempty"`
-	Thread   struct {
-		ID string `json:"id"`
-	} `json:"thread,omitempty"`
-}
-
-func (r *ThreadResumeResult) GetThreadID() string {
-	if r.ThreadID != "" {
-		return r.ThreadID
-	}
-	return r.Thread.ID
-}
-
-func (c *Codex) ThreadResume(ctx context.Context, params *ThreadResumeParams) (*ThreadResumeResult, error) {
-	return callTyped[ThreadResumeResult](c, ctx, "thread/resume", params)
+func (c *Codex) ThreadResume(ctx context.Context, params *ThreadResumeParams) (*ThreadOpenResult, error) {
+	return callTyped[ThreadOpenResult](c, ctx, "thread/resume", params)
 }
 
 type ThreadForkParams struct {
 	ThreadID string `json:"threadId"`
 }
 
-type ThreadForkResult struct {
-	ThreadID string `json:"threadId,omitempty"`
-	Thread   struct {
-		ID string `json:"id"`
-	} `json:"thread,omitempty"`
-}
-
-func (r *ThreadForkResult) GetThreadID() string {
-	if r.ThreadID != "" {
-		return r.ThreadID
-	}
-	return r.Thread.ID
-}
-
-func (c *Codex) ThreadFork(ctx context.Context, params *ThreadForkParams) (*ThreadForkResult, error) {
-	return callTyped[ThreadForkResult](c, ctx, "thread/fork", params)
+func (c *Codex) ThreadFork(ctx context.Context, params *ThreadForkParams) (*ThreadOpenResult, error) {
+	return callTyped[ThreadOpenResult](c, ctx, "thread/fork", params)
 }
 
 type ThreadCompactParams struct {
@@ -263,10 +236,6 @@ type TurnCompletedNotification struct {
 type TurnFailedNotification struct {
 	ThreadID string   `json:"threadId"`
 	Turn     TurnInfo `json:"turn"`
-}
-
-type ThreadStartedNotification struct {
-	Thread json.RawMessage `json:"thread,omitempty"` // full thread object
 }
 
 type ThreadStatusChangedNotification struct {

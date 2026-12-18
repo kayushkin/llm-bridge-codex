@@ -43,7 +43,7 @@ type Translator struct {
 	// override for each thread. No map entry means Codex reported no usable
 	// threshold, including its undocumented internal default.
 	autoCompactThresholdTokens map[string]int              // threadID → explicit total-context limit
-	model                      string                      // current model (from thread info or turn completion)
+	model                      string                      // model for this thread, including any turn override or reroute
 	finalAnswerIDs             map[string]struct{}         // item IDs that are "final_answer" phase
 	startedTools               map[string]struct{}         // item IDs already emitted as tool_call
 	completedTools             map[string]struct{}         // item IDs already emitted as tool_result
@@ -532,25 +532,20 @@ func (t *Translator) toolCallCount(threadID string) int {
 }
 
 // RegisterHandlers wires up all Codex notification→event translations.
+func (t *Translator) setModel(model string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.model = model
+}
+
+func (t *Translator) currentModel() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.model
+}
+
 func (t *Translator) RegisterHandlers(srv *AppServer) {
 	// --- Thread lifecycle ---
-	t.onThisThread(srv, "thread/started", func(_ string, params json.RawMessage) {
-		var n ThreadStartedNotification
-		if err := json.Unmarshal(params, &n); err != nil {
-			return
-		}
-		// Extract model provider from thread info.
-		var threadInfo struct {
-			ModelProvider string `json:"modelProvider"`
-			CliVersion    string `json:"cliVersion"`
-		}
-		if err := json.Unmarshal(n.Thread, &threadInfo); err == nil && threadInfo.ModelProvider != "" {
-			t.model = threadInfo.ModelProvider
-		}
-		// SessionState is derived centrally by llm-bridge-server; no
-		// EventSessionState emission here.
-	})
-
 	t.onThisThread(srv, "thread/status/changed", func(_ string, params json.RawMessage) {
 		var n ThreadStatusChangedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
@@ -588,7 +583,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		}, n.TokenUsage.ModelContextWindow)
 		// Publish the call before the next tool starts so a budget can stop the turn.
 		event := t.event(msg.EventAPICall)
-		event.APICall = &msg.APICallEvent{Model: t.model, InputTokens: last.InputTokens - last.CachedInputTokens,
+		event.APICall = &msg.APICallEvent{Model: t.currentModel(), InputTokens: last.InputTokens - last.CachedInputTokens,
 			CacheReadTokens: last.CachedInputTokens, OutputTokens: last.OutputTokens}
 		t.emit(event)
 	})
@@ -600,7 +595,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		}
 		// Update model from turn completion if provided.
 		if n.Model != "" {
-			t.model = n.Model
+			t.setModel(n.Model)
 		}
 		finalText := t.accumulatedText(n.ThreadID)
 		usage := t.getUsage(n.ThreadID)
@@ -612,7 +607,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 			Text:       finalText,
 			NumTurns:   1,
 			APICalls:   toolCount + 1,
-			Model:      t.model,
+			Model:      t.currentModel(),
 			DurationMS: int64(n.Turn.DurationMs),
 			Usage:      usage,
 		}
@@ -962,16 +957,16 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	// --- Model rerouted ---
 	t.onThisThread(srv, "model/rerouted", func(_ string, params json.RawMessage) {
 		var n struct {
-			Model string `json:"model,omitempty"`
+			ToModel string `json:"toModel"`
 		}
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
 		}
-		if n.Model != "" {
-			t.model = n.Model
+		if n.ToModel != "" {
+			t.setModel(n.ToModel)
 		}
 		e := t.event(msg.EventSystem)
-		e.System = &msg.SystemEvent{Subtype: "model_rerouted", Message: n.Model}
+		e.System = &msg.SystemEvent{Subtype: "model_rerouted", Message: n.ToModel}
 		e.Raw = params
 		t.emit(e)
 	})
