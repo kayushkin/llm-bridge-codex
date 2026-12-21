@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"strconv"
 	"sync"
@@ -51,10 +52,44 @@ type appServerActivityClock struct {
 	now                 func() time.Time
 	lastActivityAt      time.Time
 	pendingRequestCount int
+	sleepDeadlines      map[string]time.Time
 }
 
 func newAppServerActivityClock(now func() time.Time) *appServerActivityClock {
 	return &appServerActivityClock{now: now, lastActivityAt: now()}
+}
+
+// beginTurn clears unfinished sleeps from a previous turn before sending
+// turn/start. Notifications can arrive before the response.
+func (clock *appServerActivityClock) beginTurn() {
+	clock.mutex.Lock()
+	defer clock.mutex.Unlock()
+	clear(clock.sleepDeadlines)
+	clock.lastActivityAt = clock.now()
+}
+
+// A clock.sleep item can be silent for longer than the idle limit. Give it
+// only the requested time, even if the completion notification never arrives.
+func (clock *appServerActivityClock) beginSleep(item CodexItem) {
+	if item.ID == "" || item.DurationMS == nil || *item.DurationMS <= 0 || *item.DurationMS > math.MaxInt64/int64(time.Millisecond) {
+		log.Printf("[turn] invalid sleep ID or duration for %q", item.ID)
+		return
+	}
+	clock.mutex.Lock()
+	defer clock.mutex.Unlock()
+	if clock.sleepDeadlines == nil {
+		clock.sleepDeadlines = make(map[string]time.Time)
+	}
+	if _, exists := clock.sleepDeadlines[item.ID]; !exists {
+		clock.sleepDeadlines[item.ID] = clock.now().Add(time.Duration(*item.DurationMS) * time.Millisecond)
+	}
+}
+
+func (clock *appServerActivityClock) endSleep(itemID string) {
+	clock.mutex.Lock()
+	defer clock.mutex.Unlock()
+	delete(clock.sleepDeadlines, itemID)
+	clock.lastActivityAt = clock.now()
 }
 
 // recordActivity marks that the app-server sent something just now.
@@ -86,13 +121,19 @@ func (clock *appServerActivityClock) endRequest() {
 	clock.lastActivityAt = clock.now()
 }
 
-// quietDuration reports how long the app-server has sent nothing, and whether
-// a request is still being answered (in which case the quiet time does not
-// count against the turn).
+// quietDuration excludes scheduled sleep from silence and reports whether
+// the bridge still owes the app-server a response.
 func (clock *appServerActivityClock) quietDuration() (quiet time.Duration, requestPending bool) {
 	clock.mutex.Lock()
 	defer clock.mutex.Unlock()
-	return clock.now().Sub(clock.lastActivityAt), clock.pendingRequestCount > 0
+	lastBusy := clock.lastActivityAt
+	for _, deadline := range clock.sleepDeadlines {
+		if deadline.After(lastBusy) {
+			lastBusy = deadline
+		}
+	}
+	// Recheck at least once per idle interval in case a sleep ends early.
+	return max(0, clock.now().Sub(lastBusy)), clock.pendingRequestCount > 0
 }
 
 // turnIdleTimeoutError says a turn ended because the app-server went quiet.
@@ -106,9 +147,8 @@ func (err *turnIdleTimeoutError) Error() string {
 		err.quiet.Round(time.Second), err.idleTimeout, turnIdleTimeoutEnvironmentVariable)
 }
 
-// waitForTurnEnd blocks until turnDone fires, ctx ends, or the app-server has
-// sent nothing for idleTimeout while no request of its is pending. An
-// idleTimeout of 0 waits for turnDone or ctx with no watchdog.
+// waitForTurnEnd waits for completion, cancellation or an idle timeout.
+// Zero disables the watchdog.
 func waitForTurnEnd(ctx context.Context, turnDone <-chan struct{}, clock *appServerActivityClock, idleTimeout time.Duration) error {
 	if idleTimeout <= 0 {
 		select {

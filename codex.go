@@ -154,14 +154,24 @@ func TextInput(text string) []TurnInputItem {
 	return []TurnInputItem{{Type: "text", Text: text}}
 }
 
-func (c *Codex) TurnStart(ctx context.Context, params *TurnStartParams) error {
-	_, err := c.call(ctx, "turn/start", params)
-	return err
+type TurnStartResult struct {
+	Turn TurnInfo `json:"turn"`
+}
+
+func (c *Codex) TurnStart(ctx context.Context, params *TurnStartParams) (*TurnStartResult, error) {
+	result, err := callTyped[TurnStartResult](c, ctx, "turn/start", params)
+	if err != nil {
+		return nil, err
+	}
+	if result.Turn.ID == "" {
+		return nil, fmt.Errorf("codex returned no turn ID")
+	}
+	return result, nil
 }
 
 type TurnInterruptParams struct {
 	ThreadID string `json:"threadId"`
-	TurnID   string `json:"turnId,omitempty"`
+	TurnID   string `json:"turnId"`
 }
 
 func (c *Codex) TurnInterrupt(ctx context.Context, params *TurnInterruptParams) error {

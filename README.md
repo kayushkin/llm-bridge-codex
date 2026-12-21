@@ -90,7 +90,7 @@ Subsequent turns:
 | `CODEX_APPROVAL_MODE` | `never` | Codex approval policy. Accepted: `never`, `on-request`, `granular`, `untrusted`. |
 | `CODEX_SANDBOX` | `workspace-write` | Codex sandbox mode. Accepted: `read-only`, `workspace-write`, `danger-full-access`. |
 | `CODEX_EFFORT` | — | Codex reasoning effort, forwarded as `turn/start.effort`. |
-| `CODEX_TURN_IDLE_TIMEOUT_SEC` | `1200` | End a turn when the codex app-server sends nothing for this many seconds while none of its requests (approvals) is pending; the bridge then interrupts the turn. A busy turn runs as long as it needs. `0` turns this off; a negative or unparseable value stops the bridge at startup. |
+| `CODEX_TURN_IDLE_TIMEOUT_SEC` | `1200` | Interrupt a turn after this many seconds of silence. Pending approval requests suspend the timer. For a `clock.sleep` call, silence counts from the requested wake time or from an earlier completion. A missing wake-up cannot suspend the timer forever. `0` turns this off; a negative or unparseable value stops the bridge at startup. |
 
 All env defaults can be overridden per-session via `start` params (`model`, `work_dir`, `permission_mode`, `sandbox`, `effort`). Setting `auto_approve=true` on `start` forces `approval=never` + `sandbox=workspace-write` regardless of env values.
 
@@ -164,9 +164,9 @@ bridge-server passes a PreToolUse hook in `codex_hooks` that posts every tool ca
 
 ## Interrupt and Shutdown
 
-- `SIGINT` to the bridge → `turn/interrupt` on the active thread, then emit `session_state(idle)`.
+- `SIGINT` to the bridge → `turn/interrupt` with the thread ID and the turn ID returned by `turn/start`. An idle session sends no interrupt.
 - `SIGTERM` to the bridge → graceful shutdown (close WebSocket, leave the codex `app-server` process running for the next session).
-- stdin EOF → `turn/interrupt` on shutdown if a thread is active.
+- stdin EOF → `turn/interrupt` on shutdown if a turn is active.
 
 ## Testing
 

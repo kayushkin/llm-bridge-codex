@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/kayushkin/llm-bridge/msg"
@@ -27,6 +28,8 @@ type Bridge struct {
 	// so a later message says why it cannot run instead of "no active thread".
 	resumeFailure error
 	turnDone      chan struct{}
+	// SIGINT can arrive on a separate goroutine. Publish both IDs together.
+	activeTurn atomic.Pointer[TurnInterruptParams]
 	// activityClock hears about everything the app-server sends; startTurn
 	// ends a turn only after cfg.TurnIdleTimeout of quiet.
 	activityClock *appServerActivityClock
@@ -103,33 +106,16 @@ func (b *Bridge) Init(ctx context.Context, sessionID, clientID string, emit func
 	b.trans.RegisterHandlers(b.app)
 	b.trans.RegisterApprovalHandlers(b.app)
 
-	// Wire turn completion to signal the handler.
-	origTurnCompleted := b.app.notifHandlers["turn/completed"]
-	log.Printf("[handler] origTurnCompleted registered: %v", origTurnCompleted != nil)
-	b.app.OnNotification("turn/completed", func(method string, params json.RawMessage) {
-		log.Printf("[handler] turn/completed wrapper called")
-		if origTurnCompleted != nil {
-			origTurnCompleted(method, params)
-		}
-		log.Printf("[handler] signaling turnDone")
-		select {
-		case b.turnDone <- struct{}{}:
-			log.Printf("[handler] turnDone signaled")
-		default:
-			log.Printf("[handler] turnDone channel full")
-		}
-	})
-
-	origTurnFailed := b.app.notifHandlers["turn/failed"]
-	b.app.OnNotification("turn/failed", func(method string, params json.RawMessage) {
-		if origTurnFailed != nil {
-			origTurnFailed(method, params)
+	// Only this thread's terminal notifications reach the callback.
+	b.trans.turnFinished = func(turnID string) {
+		if active := b.activeTurn.Load(); active != nil && active.TurnID != turnID {
+			return
 		}
 		select {
 		case b.turnDone <- struct{}{}:
 		default:
 		}
-	})
+	}
 
 	// Note: app.Start is deferred to ensureAppServer (called from
 	// HandleStart / HandleResumeThread) so per-session `-c key=value`
@@ -764,10 +750,11 @@ func (b *Bridge) HandleCompact(ctx context.Context) error {
 
 // HandleInterrupt interrupts the current turn.
 func (b *Bridge) HandleInterrupt(ctx context.Context) error {
-	if b.threadID == "" {
+	turn := b.activeTurn.Load()
+	if turn == nil {
 		return nil
 	}
-	return b.codex.TurnInterrupt(ctx, &TurnInterruptParams{ThreadID: b.threadID})
+	return b.codex.TurnInterrupt(ctx, turn)
 }
 
 // HandleSetModel changes the model used for subsequent turns.
@@ -865,40 +852,50 @@ func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 	if b.cfg.CodexModel != "" {
 		b.trans.setModel(b.cfg.CodexModel)
 	}
-	b.activityClock.recordActivity()
-	if err := b.codex.TurnStart(ctx, &TurnStartParams{
+	b.activityClock.beginTurn()
+	started, err := b.codex.TurnStart(ctx, &TurnStartParams{
 		ThreadID:       b.threadID,
 		Input:          TextInput(prompt),
 		Model:          b.cfg.CodexModel,
 		ApprovalPolicy: b.cfg.ApprovalMode,
 		SandboxPolicy:  sandboxModeToPolicy(b.cfg.SandboxPolicy),
 		Effort:         b.cfg.Effort,
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("turn/start: %w", err)
 	}
+	turn := &TurnInterruptParams{ThreadID: b.threadID, TurnID: started.Turn.ID}
+	b.activeTurn.Store(turn)
 
 	// Block until the turn completes or fails, or codex goes quiet for
 	// cfg.TurnIdleTimeout. A quiet turn is interrupted, so codex stops
 	// working on a turn the bridge has already reported as ended.
-	err := waitForTurnEnd(ctx, b.turnDone, b.activityClock, b.cfg.TurnIdleTimeout)
+	err = waitForTurnEnd(ctx, b.turnDone, b.activityClock, b.cfg.TurnIdleTimeout)
 	var idleErr *turnIdleTimeoutError
 	if errors.As(err, &idleErr) {
 		interruptCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if interruptErr := b.codex.TurnInterrupt(interruptCtx, &TurnInterruptParams{ThreadID: b.threadID}); interruptErr != nil {
+		if interruptErr := b.codex.TurnInterrupt(interruptCtx, turn); interruptErr != nil {
 			return fmt.Errorf("%w; interrupting the turn also failed: %v", err, interruptErr)
 		}
+		b.activeTurn.Store(nil)
 		return fmt.Errorf("%w; interrupted the turn", err)
+	}
+	// On cancellation Shutdown still needs the target.
+	if err == nil {
+		b.activeTurn.Store(nil)
 	}
 	return err
 }
 
 // Shutdown gracefully disconnects from the app-server.
 func (b *Bridge) Shutdown() {
-	if b.threadID != "" && b.codex != nil {
+	if b.activeTurn.Load() != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = b.codex.TurnInterrupt(ctx, &TurnInterruptParams{ThreadID: b.threadID})
+		if err := b.HandleInterrupt(ctx); err != nil {
+			log.Printf("[bridge] interrupt on shutdown: %v", err)
+		}
 	}
 	if b.app != nil {
 		b.app.Shutdown()

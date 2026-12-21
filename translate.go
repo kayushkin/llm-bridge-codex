@@ -40,6 +40,9 @@ type Translator struct {
 	turnStarted     bool
 	lastTotalTokens int
 
+	// Signal the waiter only after the terminal event for our thread.
+	turnFinished func(turnID string)
+
 	// Per-turn accumulators.
 	text      map[string]*strings.Builder // threadID → accumulated text
 	toolCalls map[string]int              // threadID → tool count
@@ -263,9 +266,8 @@ func hookEvent(t *Translator, params json.RawMessage, phase string) msg.Event {
 	return e
 }
 
-func (t *Translator) resetTurn(threadID string) {
+func (t *Translator) finishTurn(threadID, turnID string) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	delete(t.text, threadID)
 	delete(t.toolCalls, threadID)
 	delete(t.usage, threadID)
@@ -276,6 +278,10 @@ func (t *Translator) resetTurn(threadID string) {
 	t.toolNames = make(map[string]string)
 	t.toolOutput = make(map[string]*strings.Builder)
 	t.subagentActivities = make(map[string]struct{})
+	t.mu.Unlock()
+	if t.turnFinished != nil {
+		t.turnFinished(turnID)
+	}
 }
 
 // emitToolCallOnce accepts both Codex notification dialects. Current app-server
@@ -627,7 +633,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emit(e)
 
 		// Turn-end state derived centrally from EventResult.
-		t.resetTurn(n.ThreadID)
+		t.finishTurn(n.ThreadID, n.Turn.ID)
 	})
 
 	t.onThisThread(srv, "turn/failed", func(_ string, params json.RawMessage) {
@@ -645,7 +651,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emit(e)
 
 		// SessionError derived centrally from EventError.
-		t.resetTurn(n.ThreadID)
+		t.finishTurn(n.ThreadID, n.Turn.ID)
 	})
 
 	// --- Generic item lifecycle (provides metadata for all item types) ---
@@ -653,6 +659,10 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		var n ItemNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
+		}
+
+		if n.Item.Type == "sleep" && srv.activityClock != nil {
+			srv.activityClock.beginSleep(n.Item)
 		}
 
 		// Track final_answer phase messages so we only accumulate their text.
@@ -683,6 +693,9 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		var n ItemNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
+		}
+		if n.Item.Type == "sleep" && srv.activityClock != nil {
+			srv.activityClock.endSleep(n.Item.ID)
 		}
 		// For agentMessage items, emit the full completed text as a system event.
 		// This provides the complete message without cut-up streaming.
