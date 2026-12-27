@@ -21,13 +21,17 @@ const harness = msg.HarnessCodex
 type Translator struct {
 	mu        sync.Mutex
 	sessionID string // harness session ID (thread ID once known, bridge ID before)
-	// threadID is this session's own Codex thread, empty until SetSessionID
-	// names it. Notifications for any other thread are dropped: see
-	// onThisThread.
+	// threadID is the Codex thread this translates for: this session's own,
+	// empty until SetSessionID names it, or a subagent's. A notification for
+	// any other thread goes to subagents: see onThisThread.
 	threadID string
-	bridgeID string // server-assigned bridge_id (stable PK)
-	clientID string // frontend correlation key (passed through unchanged)
-	emit     func(msg.Event)
+	// isSubagent is set on the translator of a subagent's thread.
+	isSubagent bool
+	// subagents is shared by the session's translator and its subagents'.
+	subagents *subagentThreads
+	bridgeID  string // server-assigned bridge_id (stable PK)
+	clientID  string // frontend correlation key (passed through unchanged)
+	emit      func(msg.Event)
 
 	// permissionGateURL is this session's permission gate, the full address
 	// (…/permission/codex-prehook/{bridge_id}) the spawn set in
@@ -88,6 +92,7 @@ func NewTranslator(sessionID, clientID string, emit func(msg.Event)) *Translator
 		toolOutput:                 make(map[string]*strings.Builder),
 
 		subagentActivities: make(map[string]struct{}),
+		subagents:          newSubagentThreads(),
 	}
 }
 
@@ -113,23 +118,20 @@ func (t *Translator) SetAutoCompactThresholdTokens(threadID string, limit int) {
 	t.autoCompactThresholdTokens[threadID] = limit
 }
 
-// onThisThread registers h for a notification method, and drops each
-// notification that names a thread other than this session's own.
-//
-// Codex sends a spawned subagent's notifications over its parent's
-// connection: measured on codex-cli 0.165.0, the child thread's turn/started,
-// agentMessage items, thread/status/changed and turn/completed all arrived
-// there, each with the child's threadId. Passed on, they read as the parent's
-// own: the child's answer became the parent's text and the child's
-// turn/completed became a result that ended the parent's turn while it was
-// still waiting on the child. The parent learns of the child from its own
-// subAgentActivity items (subagentActivityEvent), and the child's work is in
-// its own rollout file, which discovery reads into the child's session.
+// onThisThread returns a function that registers a handler for a notification
+// method, and hands each notification that names a thread other than this
+// translator's own to the subagent whose thread it is (see subagentThreads).
 //
 // A notification that names no thread, and every notification before
 // SetSessionID names this session's thread, passes through.
-func (t *Translator) onThisThread(srv *AppServer, method string, h NotificationHandler) {
-	srv.OnNotification(method, func(m string, params json.RawMessage) {
+func (t *Translator) onThisThread(register func(string, NotificationHandler)) func(string, NotificationHandler) {
+	return func(method string, h NotificationHandler) {
+		register(method, t.handOverOtherThreads(method, h))
+	}
+}
+
+func (t *Translator) handOverOtherThreads(method string, h NotificationHandler) NotificationHandler {
+	return func(m string, params json.RawMessage) {
 		var named struct {
 			ThreadID string `json:"threadId"`
 		}
@@ -140,11 +142,12 @@ func (t *Translator) onThisThread(srv *AppServer, method string, h NotificationH
 			own := t.threadID
 			t.mu.Unlock()
 			if own != "" && named.ThreadID != own {
+				t.subagents.notify(named.ThreadID, method, params)
 				return
 			}
 		}
 		h(m, params)
-	})
+	}
 }
 
 // subagentActivityEvent turns a subAgentActivity item into the task frame
@@ -181,6 +184,9 @@ func (t *Translator) subagentActivityEvent(item CodexItem) (msg.Event, bool) {
 			TaskType:                 msg.TaskTypeLocalAgent,
 			Description:              item.AgentPath,
 			SubagentHarnessSessionID: item.AgentThreadID,
+		}
+		if t.isSubagent {
+			e.System.ParentTaskID = t.threadID
 		}
 	case "completed":
 		e.System = &msg.SystemEvent{
@@ -547,7 +553,6 @@ func (t *Translator) toolCallCount(threadID string) int {
 	return t.toolCalls[threadID]
 }
 
-// RegisterHandlers wires up all Codex notification→event translations.
 func (t *Translator) setModel(model string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -560,9 +565,16 @@ func (t *Translator) currentModel() string {
 	return t.model
 }
 
+// RegisterHandlers wires up all Codex notification→event translations.
 func (t *Translator) RegisterHandlers(srv *AppServer) {
+	t.registerHandlers(srv.OnNotification, srv.activityClock)
+}
+
+func (t *Translator) registerHandlers(register func(string, NotificationHandler), activityClock *appServerActivityClock) {
+	onNotification := t.onThisThread(register)
+
 	// --- Thread lifecycle ---
-	t.onThisThread(srv, "thread/status/changed", func(_ string, params json.RawMessage) {
+	onNotification("thread/status/changed", func(_ string, params json.RawMessage) {
 		var n ThreadStatusChangedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -574,7 +586,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Turn lifecycle ---
-	t.onThisThread(srv, "turn/started", func(_ string, params json.RawMessage) {
+	onNotification("turn/started", func(_ string, params json.RawMessage) {
 		var n TurnStartedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -585,7 +597,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// Token usage is reported separately before turn/completed.
-	t.onThisThread(srv, "thread/tokenUsage/updated", func(_ string, params json.RawMessage) {
+	onNotification("thread/tokenUsage/updated", func(_ string, params json.RawMessage) {
 		var n TokenUsageNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -606,7 +618,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emit(event)
 	})
 
-	t.onThisThread(srv, "turn/completed", func(_ string, params json.RawMessage) {
+	onNotification("turn/completed", func(_ string, params json.RawMessage) {
 		var n TurnCompletedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -614,6 +626,12 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		// Update model from turn completion if provided.
 		if n.Model != "" {
 			t.setModel(n.Model)
+		}
+		// A subagent's end is its parent's to report, by the subAgentActivity
+		// item, and its text has been sent as it came.
+		if t.isSubagent {
+			t.finishTurn(n.ThreadID, n.Turn.ID)
+			return
 		}
 		finalText := t.accumulatedText(n.ThreadID)
 		usage := t.getUsage(n.ThreadID)
@@ -636,7 +654,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.finishTurn(n.ThreadID, n.Turn.ID)
 	})
 
-	t.onThisThread(srv, "turn/failed", func(_ string, params json.RawMessage) {
+	onNotification("turn/failed", func(_ string, params json.RawMessage) {
 		var n TurnFailedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -655,14 +673,14 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Generic item lifecycle (provides metadata for all item types) ---
-	t.onThisThread(srv, "item/started", func(_ string, params json.RawMessage) {
+	onNotification("item/started", func(_ string, params json.RawMessage) {
 		var n ItemNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
 		}
 
-		if n.Item.Type == "sleep" && srv.activityClock != nil {
-			srv.activityClock.beginSleep(n.Item)
+		if n.Item.Type == "sleep" && activityClock != nil {
+			activityClock.beginSleep(n.Item)
 		}
 
 		// Track final_answer phase messages so we only accumulate their text.
@@ -677,6 +695,9 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		if e, ok := t.subagentActivityEvent(n.Item); ok {
 			e.Raw = params
 			t.emit(e)
+			if e.System.Subtype == "task_started" {
+				t.subagents.start(t, activityClock, n.Item)
+			}
 		}
 
 		// Emit system event for item start (useful for debugging/observability).
@@ -689,13 +710,13 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emit(e)
 	})
 
-	t.onThisThread(srv, "item/completed", func(_ string, params json.RawMessage) {
+	onNotification("item/completed", func(_ string, params json.RawMessage) {
 		var n ItemNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
 		}
-		if n.Item.Type == "sleep" && srv.activityClock != nil {
-			srv.activityClock.endSleep(n.Item.ID)
+		if n.Item.Type == "sleep" && activityClock != nil {
+			activityClock.endSleep(n.Item.ID)
 		}
 		// For agentMessage items, emit the full completed text as a system event.
 		// This provides the complete message without cut-up streaming.
@@ -715,11 +736,14 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		if e, ok := t.subagentActivityEvent(n.Item); ok {
 			e.Raw = params
 			t.emit(e)
+			if e.System.Subtype == "task_started" {
+				t.subagents.start(t, activityClock, n.Item)
+			}
 		}
 	})
 
 	// --- Agent message (text streaming) ---
-	t.onThisThread(srv, "item/agentMessage/delta", func(_ string, params json.RawMessage) {
+	onNotification("item/agentMessage/delta", func(_ string, params json.RawMessage) {
 		var n AgentMessageDeltaNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -749,12 +773,12 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emit(e)
 	})
 
-	t.onThisThread(srv, "item/agentMessage/completed", func(_ string, params json.RawMessage) {
+	onNotification("item/agentMessage/completed", func(_ string, params json.RawMessage) {
 		// Full text already accumulated from deltas — no event needed.
 	})
 
 	// --- Reasoning / thinking ---
-	t.onThisThread(srv, "item/reasoning/textDelta", func(_ string, params json.RawMessage) {
+	onNotification("item/reasoning/textDelta", func(_ string, params json.RawMessage) {
 		var n ReasoningTextDeltaNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -765,7 +789,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emit(e)
 	})
 
-	t.onThisThread(srv, "item/reasoning/summaryTextDelta", func(_ string, params json.RawMessage) {
+	onNotification("item/reasoning/summaryTextDelta", func(_ string, params json.RawMessage) {
 		var n ReasoningSummaryTextDeltaNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -777,7 +801,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Command execution ---
-	t.onThisThread(srv, "item/commandExecution/started", func(_ string, params json.RawMessage) {
+	onNotification("item/commandExecution/started", func(_ string, params json.RawMessage) {
 		var n CommandExecutionStartedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -786,7 +810,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emitToolCallOnce(n.ThreadID, n.ItemID, "command_execution", input, params)
 	})
 
-	t.onThisThread(srv, "item/commandExecution/outputDelta", func(_ string, params json.RawMessage) {
+	onNotification("item/commandExecution/outputDelta", func(_ string, params json.RawMessage) {
 		var n CommandExecutionOutputDeltaNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -797,7 +821,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.appendToolOutput(n.ItemID, n.Delta)
 	})
 
-	t.onThisThread(srv, "item/commandExecution/completed", func(_ string, params json.RawMessage) {
+	onNotification("item/commandExecution/completed", func(_ string, params json.RawMessage) {
 		var n CommandExecutionCompletedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -811,7 +835,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- File changes ---
-	t.onThisThread(srv, "item/fileChange/started", func(_ string, params json.RawMessage) {
+	onNotification("item/fileChange/started", func(_ string, params json.RawMessage) {
 		var n FileChangeStartedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -820,7 +844,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emitToolCallOnce(n.ThreadID, n.ItemID, "file_change", input, params)
 	})
 
-	t.onThisThread(srv, "item/fileChange/outputDelta", func(_ string, params json.RawMessage) {
+	onNotification("item/fileChange/outputDelta", func(_ string, params json.RawMessage) {
 		var n FileChangeOutputDeltaNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -828,7 +852,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.appendToolOutput(n.ItemID, n.Delta)
 	})
 
-	t.onThisThread(srv, "item/fileChange/completed", func(_ string, params json.RawMessage) {
+	onNotification("item/fileChange/completed", func(_ string, params json.RawMessage) {
 		var n FileChangeCompletedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -841,7 +865,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- MCP tool calls ---
-	t.onThisThread(srv, "item/mcpToolCall/started", func(_ string, params json.RawMessage) {
+	onNotification("item/mcpToolCall/started", func(_ string, params json.RawMessage) {
 		var n MCPToolCallStartedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -849,7 +873,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emitToolCallOnce(n.ThreadID, n.ItemID, n.ToolName, json.RawMessage(n.Arguments), params)
 	})
 
-	t.onThisThread(srv, "item/mcpToolCall/completed", func(_ string, params json.RawMessage) {
+	onNotification("item/mcpToolCall/completed", func(_ string, params json.RawMessage) {
 		var n MCPToolCallCompletedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -858,7 +882,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Collab tool calls ---
-	t.onThisThread(srv, "item/collabToolCall/started", func(_ string, params json.RawMessage) {
+	onNotification("item/collabToolCall/started", func(_ string, params json.RawMessage) {
 		var n CollabToolCallStartedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -866,7 +890,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emitToolCallOnce(n.ThreadID, n.ItemID, n.ToolName, json.RawMessage(n.Arguments), params)
 	})
 
-	t.onThisThread(srv, "item/collabToolCall/completed", func(_ string, params json.RawMessage) {
+	onNotification("item/collabToolCall/completed", func(_ string, params json.RawMessage) {
 		var n CollabToolCallCompletedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -875,7 +899,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Web search ---
-	t.onThisThread(srv, "item/webSearch/started", func(_ string, params json.RawMessage) {
+	onNotification("item/webSearch/started", func(_ string, params json.RawMessage) {
 		var n WebSearchStartedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -884,7 +908,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 		t.emitToolCallOnce(n.ThreadID, n.ItemID, "web_search", input, params)
 	})
 
-	t.onThisThread(srv, "item/webSearch/completed", func(_ string, params json.RawMessage) {
+	onNotification("item/webSearch/completed", func(_ string, params json.RawMessage) {
 		var n WebSearchCompletedNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -893,7 +917,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Plan ---
-	t.onThisThread(srv, "item/plan/delta", func(_ string, params json.RawMessage) {
+	onNotification("item/plan/delta", func(_ string, params json.RawMessage) {
 		var n PlanDeltaNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -905,7 +929,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Item errors ---
-	t.onThisThread(srv, "item/error", func(_ string, params json.RawMessage) {
+	onNotification("item/error", func(_ string, params json.RawMessage) {
 		var n ItemErrorNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			return
@@ -917,7 +941,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Top-level error ---
-	t.onThisThread(srv, "error", func(_ string, params json.RawMessage) {
+	onNotification("error", func(_ string, params json.RawMessage) {
 		var n struct {
 			Message string `json:"message"`
 			Code    string `json:"code,omitempty"`
@@ -942,23 +966,23 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	// same way it treats a Claude Code one. Filing them as EventSystem with a
 	// subtype string reached the client as opaque text, so nothing downstream
 	// could tell which hook ran, against which tool, or whether it blocked.
-	t.onThisThread(srv, "hook/started", func(_ string, params json.RawMessage) {
+	onNotification("hook/started", func(_ string, params json.RawMessage) {
 		t.emit(hookEvent(t, params, "started"))
 	})
 
-	t.onThisThread(srv, "hook/completed", func(_ string, params json.RawMessage) {
+	onNotification("hook/completed", func(_ string, params json.RawMessage) {
 		t.emit(hookEvent(t, params, "completed"))
 	})
 
 	// --- Turn diff/plan updates ---
-	t.onThisThread(srv, "turn/diff/updated", func(_ string, params json.RawMessage) {
+	onNotification("turn/diff/updated", func(_ string, params json.RawMessage) {
 		e := t.event(msg.EventSystem)
 		e.System = &msg.SystemEvent{Subtype: "turn_diff_updated"}
 		e.Raw = params
 		t.emit(e)
 	})
 
-	t.onThisThread(srv, "turn/plan/updated", func(_ string, params json.RawMessage) {
+	onNotification("turn/plan/updated", func(_ string, params json.RawMessage) {
 		var n struct {
 			Plan string `json:"plan,omitempty"`
 		}
@@ -972,7 +996,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Thread compaction completed ---
-	t.onThisThread(srv, "thread/compacted", func(_ string, params json.RawMessage) {
+	onNotification("thread/compacted", func(_ string, params json.RawMessage) {
 		e := t.event(msg.EventSystem)
 		e.System = &msg.SystemEvent{Subtype: "thread_compacted"}
 		e.Raw = params
@@ -980,7 +1004,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Model rerouted ---
-	t.onThisThread(srv, "model/rerouted", func(_ string, params json.RawMessage) {
+	onNotification("model/rerouted", func(_ string, params json.RawMessage) {
 		var n struct {
 			ToModel string `json:"toModel"`
 		}
@@ -997,14 +1021,14 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Auto-approval review ---
-	t.onThisThread(srv, "item/autoApprovalReview/started", func(_ string, params json.RawMessage) {
+	onNotification("item/autoApprovalReview/started", func(_ string, params json.RawMessage) {
 		e := t.event(msg.EventSystem)
 		e.System = &msg.SystemEvent{Subtype: "auto_approval_review_started"}
 		e.Raw = params
 		t.emit(e)
 	})
 
-	t.onThisThread(srv, "item/autoApprovalReview/completed", func(_ string, params json.RawMessage) {
+	onNotification("item/autoApprovalReview/completed", func(_ string, params json.RawMessage) {
 		e := t.event(msg.EventSystem)
 		e.System = &msg.SystemEvent{Subtype: "auto_approval_review_completed"}
 		e.Raw = params
@@ -1012,7 +1036,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- MCP tool call progress ---
-	t.onThisThread(srv, "item/mcpToolCall/progress", func(_ string, params json.RawMessage) {
+	onNotification("item/mcpToolCall/progress", func(_ string, params json.RawMessage) {
 		e := t.event(msg.EventSystem)
 		e.System = &msg.SystemEvent{Subtype: "mcp_tool_call_progress"}
 		e.Raw = params
@@ -1020,7 +1044,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Reasoning summary part added ---
-	t.onThisThread(srv, "item/reasoning/summaryPartAdded", func(_ string, params json.RawMessage) {
+	onNotification("item/reasoning/summaryPartAdded", func(_ string, params json.RawMessage) {
 		e := t.event(msg.EventSystem)
 		e.System = &msg.SystemEvent{Subtype: "reasoning_summary_part_added"}
 		e.Raw = params
@@ -1028,7 +1052,7 @@ func (t *Translator) RegisterHandlers(srv *AppServer) {
 	})
 
 	// --- Command execution terminal interaction ---
-	t.onThisThread(srv, "item/commandExecution/terminalInteraction", func(_ string, params json.RawMessage) {
+	onNotification("item/commandExecution/terminalInteraction", func(_ string, params json.RawMessage) {
 		e := t.event(msg.EventSystem)
 		e.System = &msg.SystemEvent{Subtype: "terminal_interaction"}
 		e.Raw = params

@@ -221,3 +221,17 @@ is a chat (interactive), and a structured `source.subagent` is a subagent
 `parent_harness_session_id` so the server resolves their manager relationship.
 Existing conformance tags take precedence. Missing or unknown provenance stays
 unclassified; long turns, prompts, and parent IDs alone do not imply autonomy.
+
+## Subagents of a running session
+
+Codex sends a subagent's notifications over its parent's connection, each
+naming the subagent's thread. Each such thread gets a translator of its own
+(`subagent_threads.go`), and its events carry `harness_parent_id`, the id of the
+call that started the subagent or last sent it work, so llm-bridge-server files
+them in the subagent's session. The end of a subagent is the parent's
+`subAgentActivity` item, never the subagent's own `turn/completed`. Its model
+calls are priced like the session's own and count toward the parent session's cost.
+
+What the subagent was asked is not among them: Codex encrypts the message a
+`spawn_agent` or `followup_task` call carries, on the wire and in its rollout
+files (measured on codex-cli 0.180.0, 2026-12-26).
