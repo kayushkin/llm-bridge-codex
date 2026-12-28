@@ -143,6 +143,7 @@ type TurnStartParams struct {
 	ApprovalPolicy string         `json:"approvalPolicy,omitempty"`
 	SandboxPolicy  *SandboxPolicy `json:"sandboxPolicy,omitempty"`
 	Effort         string         `json:"effort,omitempty"`
+	ServiceTier    string         `json:"serviceTier,omitempty"`
 }
 
 type TurnInputItem struct {

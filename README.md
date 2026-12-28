@@ -130,6 +130,7 @@ Codex-specific (all optional):
 | `sandbox` | Forwarded as `thread/start.sandbox` and converted to the tagged-enum form for `turn/start.sandboxPolicy`. |
 | `effort` | Forwarded as `turn/start.effort`. |
 | `persistent` | `true` runs every turn in persistent mode: `turn/start.effort` is `persistent`, and `effort` waits underneath until the mode goes off. |
+| `service_tier` | Forwarded as `turn/start.serviceTier`: the id of one of the model's service tiers, such as `priority`. Read at `start` only; left out, codex uses its own setting. |
 | `auto_approve` | Convenience boolean — sets `approval=never`, `sandbox=workspace-write`. |
 | `disabled_tools` | Tool-store's codex tool names to turn off at app-server spawn. A codex feature name (`shell_tool`, `unified_exec`, `view_image`, `image_generation`, `multi_agent`, `browser_use`, `computer_use`, `apps`, `plugins`, `sleep_tool`, `code_mode_host`) becomes `--disable <feature>`; `web_search` becomes `-c web_search="disabled"`. Any other name fails the start with an error naming it. Read once, when the app-server spawns. |
 

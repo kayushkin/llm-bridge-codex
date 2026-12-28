@@ -379,6 +379,7 @@ func (b *Bridge) applyStartConfig(params StartParams) error {
 		b.cfg.Effort = params.Effort
 	}
 	b.cfg.Persistent = params.Persistent
+	b.cfg.ServiceTier = params.ServiceTier
 	if params.AutoApprove != nil && *params.AutoApprove {
 		b.cfg.ApprovalMode = "never"
 		b.cfg.SandboxPolicy = "workspace-write"
@@ -879,6 +880,7 @@ func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 		ApprovalPolicy: b.cfg.ApprovalMode,
 		SandboxPolicy:  sandboxModeToPolicy(b.cfg.SandboxPolicy),
 		Effort:         turnEffort(b.cfg),
+		ServiceTier:    b.cfg.ServiceTier,
 	})
 	if err != nil {
 		return fmt.Errorf("turn/start: %w", err)
@@ -950,6 +952,7 @@ type StartParams struct {
 	SystemPrompt     string `json:"system_prompt,omitempty"`
 	Effort           string `json:"effort,omitempty"`
 	Persistent       bool   `json:"persistent,omitempty"`
+	ServiceTier      string `json:"service_tier,omitempty"`
 	AutoApprove      *bool  `json:"auto_approve,omitempty"`
 
 	// BypassPermissions is the canonical "this session is bypassed" signal

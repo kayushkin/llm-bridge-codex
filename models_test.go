@@ -100,3 +100,21 @@ func TestATurnInPersistentModeTellsCodexSo(t *testing.T) {
 		t.Fatalf("turn/start went out with effort %q, want persistent", started.Effort)
 	}
 }
+
+func TestTheServiceTierGoesOutWithEachTurn(t *testing.T) {
+	bridge := &Bridge{}
+	if err := bridge.applyStartConfig(StartParams{ServiceTier: "priority"}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, started := startTestTurnWith(t, Config{ServiceTier: bridge.cfg.ServiceTier})
+	if started.ServiceTier != "priority" {
+		t.Fatalf("turn/start went out with service tier %q, want priority", started.ServiceTier)
+	}
+	encoded, err := json.Marshal(TurnStartParams{ThreadID: "thread"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "serviceTier") {
+		t.Fatalf("turn/start with no tier chosen names one: %s", encoded)
+	}
+}
