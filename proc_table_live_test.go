@@ -63,14 +63,16 @@ func TestProcProcessTableReadsAProcessEnvironmentVariable(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { child.Process.Kill(); child.Wait() })
-	// Until the child execs sleep, /proc shows the test's own environment.
+	// Until the child execs sleep, /proc shows the test's own environment. Run
+	// inside a bridge session, that already sets the session id, so wait for the
+	// child's own value rather than for any.
 	table := procProcessTable{}
 	var value string
 	var set bool
 	var err error
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		value, set, err = table.environmentValue(child.Process.Pid, bridgeSessionIDEnvironmentVariable)
-		if err != nil || set {
+		if err != nil || value == "br_live" {
 			break
 		}
 	}
