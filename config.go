@@ -18,6 +18,10 @@ type Config struct {
 	SandboxPolicy string // "read-only", "workspace-write", "danger-full-access"
 	Effort        string // Effort level for turns
 
+	// Persistent runs each turn in persistent mode, whatever Effort is: see
+	// turnEffort.
+	Persistent bool
+
 	// DisableNetwork toggles codex's sandbox network gate. When true, the
 	// harness adds `-c sandbox_workspace_write.network_access=false` to
 	// the app-server spawn. Orthogonal to ApprovalMode/SandboxPolicy.

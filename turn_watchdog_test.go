@@ -17,8 +17,16 @@ import (
 // Use the same WebSocket and notification handlers as a live session.
 func startTestTurn(t *testing.T, idleTimeout time.Duration) (*Bridge, *websocket.Conn, <-chan error) {
 	t.Helper()
+	bridge, peer, finished, _ := startTestTurnWith(t, Config{TurnIdleTimeout: idleTimeout})
+	return bridge, peer, finished
+}
+
+// startTestTurnWith starts a turn on a bridge with this config, and answers
+// what turn/start carried.
+func startTestTurnWith(t *testing.T, cfg Config) (*Bridge, *websocket.Conn, <-chan error, TurnStartParams) {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir())
-	bridge := NewBridge(Config{TurnIdleTimeout: idleTimeout}, nil)
+	bridge := NewBridge(cfg, nil)
 	if err := bridge.Init(t.Context(), "br_test", "request", func(msg.Event) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +71,11 @@ func startTestTurn(t *testing.T, idleTimeout time.Duration) (*Bridge, *websocket
 	if err := peer.WriteJSON(RPCResponse{ID: request.ID, Result: json.RawMessage(`{"turn":{"id":"turn-1","status":"inProgress","items":[]}}`)}); err != nil {
 		t.Fatal(err)
 	}
-	return bridge, peer, finished
+	var started TurnStartParams
+	if err := json.Unmarshal(request.Params, &started); err != nil {
+		t.Fatal(err)
+	}
+	return bridge, peer, finished, started
 }
 
 func notifyTestTurn(t *testing.T, peer *websocket.Conn, method, params string) {

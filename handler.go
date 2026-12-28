@@ -378,6 +378,7 @@ func (b *Bridge) applyStartConfig(params StartParams) error {
 	if params.Effort != "" {
 		b.cfg.Effort = params.Effort
 	}
+	b.cfg.Persistent = params.Persistent
 	if params.AutoApprove != nil && *params.AutoApprove {
 		b.cfg.ApprovalMode = "never"
 		b.cfg.SandboxPolicy = "workspace-write"
@@ -786,8 +787,9 @@ func (b *Bridge) HandleSetPermissionMode(mode string) {
 // HandleConfig handles mid-session config updates (config:<json> method).
 func (b *Bridge) HandleConfig(configJSON string) {
 	var cfg struct {
-		Model  string `json:"model,omitempty"`
-		Effort string `json:"effort,omitempty"`
+		Model      string `json:"model,omitempty"`
+		Effort     string `json:"effort,omitempty"`
+		Persistent *bool  `json:"persistent,omitempty"`
 	}
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
 		log.Printf("[bridge] parse config: %v", err)
@@ -799,6 +801,10 @@ func (b *Bridge) HandleConfig(configJSON string) {
 	if cfg.Effort != "" {
 		b.cfg.Effort = cfg.Effort
 		log.Printf("[bridge] effort changed to %s", cfg.Effort)
+	}
+	if cfg.Persistent != nil {
+		b.cfg.Persistent = *cfg.Persistent
+		log.Printf("[bridge] persistent mode set to %t", *cfg.Persistent)
 	}
 }
 
@@ -841,6 +847,19 @@ func sandboxModeToPolicy(mode string) *SandboxPolicy {
 	}
 }
 
+// turnEffort is the reasoning effort a turn starts with. Codex has persistent
+// mode as an effort level of the models that offer it, so while the mode is on
+// that level goes out in place of the effort chosen, which is kept for when it
+// is off again. A turn keeps the effort it started with: codex refuses
+// turn/settings/update without step_model_switching, a feature still in
+// development in codex-cli 0.180.0.
+func turnEffort(cfg Config) string {
+	if cfg.Persistent {
+		return msg.EffortPersistent
+	}
+	return cfg.Effort
+}
+
 func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 	// Drain any stale turnDone signals.
 	select {
@@ -859,7 +878,7 @@ func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 		Model:          b.cfg.CodexModel,
 		ApprovalPolicy: b.cfg.ApprovalMode,
 		SandboxPolicy:  sandboxModeToPolicy(b.cfg.SandboxPolicy),
-		Effort:         b.cfg.Effort,
+		Effort:         turnEffort(b.cfg),
 	})
 	if err != nil {
 		return fmt.Errorf("turn/start: %w", err)
@@ -930,6 +949,7 @@ type StartParams struct {
 	Sandbox          string `json:"sandbox,omitempty"`
 	SystemPrompt     string `json:"system_prompt,omitempty"`
 	Effort           string `json:"effort,omitempty"`
+	Persistent       bool   `json:"persistent,omitempty"`
 	AutoApprove      *bool  `json:"auto_approve,omitempty"`
 
 	// BypassPermissions is the canonical "this session is bypassed" signal

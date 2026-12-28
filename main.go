@@ -94,6 +94,11 @@ func main() {
 		os.Exit(runGenerateImage())
 	}
 
+	// -models: the models codex offers here and their efforts. See models.go.
+	if len(os.Args) > 1 && os.Args[1] == "-models" {
+		os.Exit(runModels(os.Stdout, os.Stderr))
+	}
+
 	if len(os.Args) > 1 && os.Args[1] == "-discover" {
 		sessions, err := discoverSessions()
 		if err != nil {
