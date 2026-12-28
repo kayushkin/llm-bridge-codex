@@ -143,7 +143,8 @@ type TurnStartParams struct {
 	ApprovalPolicy string         `json:"approvalPolicy,omitempty"`
 	SandboxPolicy  *SandboxPolicy `json:"sandboxPolicy,omitempty"`
 	Effort         string         `json:"effort,omitempty"`
-	ServiceTier    string         `json:"serviceTier,omitempty"`
+	// ServiceTier holds for this turn and the thread's later ones.
+	ServiceTier string `json:"serviceTier"`
 }
 
 type TurnInputItem struct {

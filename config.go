@@ -24,7 +24,8 @@ type Config struct {
 
 	// ServiceTier is the speed each turn asks codex for: the id of one of the
 	// model's service_tiers, such as "priority", which answers faster and uses
-	// more of the plan's allowance. Empty leaves codex's own setting.
+	// more of the plan's allowance. Empty is standard speed: see
+	// turnServiceTier.
 	ServiceTier string
 
 	// DisableNetwork toggles codex's sandbox network gate. When true, the

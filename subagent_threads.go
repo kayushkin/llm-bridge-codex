@@ -100,6 +100,7 @@ func (t *Translator) forSubagentThread(threadID string, emit func(msg.Event)) *T
 	child.threadID = threadID
 	child.isSubagent = true
 	child.model = t.model
+	child.serviceTier = t.serviceTier
 	child.subagents = t.subagents
 	return child
 }

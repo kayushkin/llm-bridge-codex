@@ -16,7 +16,8 @@ const catalogForTest = `{"models":[
   "supported_reasoning_levels":[{"effort":"low","description":"Fast"},{"effort":"ultra","description":"Delegates"}]},
  {"slug":"for-codex-itself","display_name":"Reviewer","visibility":"hide","priority":2,"supported_reasoning_levels":[]},
  {"slug":"first","display_name":"First","description":"The best one","visibility":"list","priority":1,"context_window":272000,"default_reasoning_level":"medium",
-  "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"persistent","description":"Keeps working"}]}
+  "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"persistent","description":"Keeps working"}],
+  "service_tiers":[{"id":"priority","name":"Fast","description":"2x speed, increased usage"}]}
 ]}`
 
 func TestModelListKeepsWhatCodexListsInItsOrder(t *testing.T) {
@@ -33,6 +34,12 @@ func TestModelListKeepsWhatCodexListsInItsOrder(t *testing.T) {
 	}
 	if !first.SupportsPersistent || len(first.Efforts) != 2 || first.TakesEffort(msg.EffortPersistent) {
 		t.Errorf("first = %+v; persistent is a mode of the model and no effort level", first)
+	}
+	if tier, found := first.ServiceTier("priority"); !found || tier.Name != "Fast" || tier.Description != "2x speed, increased usage" || tier.OutsidePlan {
+		t.Errorf("first's service tiers = %+v; want codex's Fast, which the plan covers", first.ServiceTiers)
+	}
+	if second.ServiceTiers == nil || len(second.ServiceTiers) != 0 {
+		t.Errorf("second's service tiers = %#v; want none, as an empty list", second.ServiceTiers)
 	}
 	if second.ID != "second" || second.SupportsPersistent || !second.TakesEffort("ultra") {
 		t.Errorf("second = %+v", second)
@@ -110,11 +117,27 @@ func TestTheServiceTierGoesOutWithEachTurn(t *testing.T) {
 	if started.ServiceTier != "priority" {
 		t.Fatalf("turn/start went out with service tier %q, want priority", started.ServiceTier)
 	}
-	encoded, err := json.Marshal(TurnStartParams{ThreadID: "thread"})
-	if err != nil {
-		t.Fatal(err)
+}
+
+// Codex keeps a thread at its last turn's tier when a turn names none, so
+// going back to standard speed has to be said.
+func TestStandardSpeedIsSaidOutLoud(t *testing.T) {
+	bridge := &Bridge{cfg: Config{ServiceTier: "priority"}}
+	bridge.HandleConfig(`{"effort":"high"}`)
+	if bridge.cfg.ServiceTier != "priority" {
+		t.Fatalf("a change that says nothing about speed moved it to %q", bridge.cfg.ServiceTier)
 	}
-	if strings.Contains(string(encoded), "serviceTier") {
-		t.Fatalf("turn/start with no tier chosen names one: %s", encoded)
+	bridge.HandleConfig(`{"service_tier":""}`)
+	_, _, _, started := startTestTurnWith(t, bridge.cfg)
+	if started.ServiceTier != "default" {
+		t.Fatalf("turn/start went out with service tier %q, want default", started.ServiceTier)
+	}
+}
+
+func TestACallSaysTheSpeedItRanAt(t *testing.T) {
+	translator := NewTranslator("session", "", func(msg.Event) {})
+	translator.setServiceTier("priority")
+	if child := translator.forSubagentThread("child", nil); translator.currentServiceTier() != "priority" || child.currentServiceTier() != "priority" {
+		t.Fatalf("speed %q, a subagent's %q; want priority for both", translator.currentServiceTier(), child.currentServiceTier())
 	}
 }

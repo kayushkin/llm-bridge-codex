@@ -61,7 +61,8 @@ Tested with `codex-cli 0.120.0`.
 ./llm-bridge-codex -discover
 
 # What codex offers to run on, as a msg.HarnessModelList: each model, the
-# efforts it takes, lowest first, and whether it has persistent mode.
+# efforts it takes, lowest first, whether it has persistent mode, and its
+# service tiers (speeds beside standard).
 ./llm-bridge-codex -models
 
 # Make images on the Codex login: a msg.ImageGenerationRequest on stdin,
@@ -115,7 +116,7 @@ Credentials are intentionally **not** routed through `aiauth` for this harness �
 | `set_model` | Update the model used for subsequent turns (in-process; no codex call). |
 | `set_permission_mode` | Update the approval policy used for subsequent turns. |
 | `control` | Generic dispatch: `subtype` ∈ `set_model`, `set_permission_mode`, `interrupt`. |
-| `config:<json>` | Mid-session config (e.g. `{"model":"…","effort":"…","persistent":true}`). A running turn keeps the settings it began with. Codex-server-driven. |
+| `config:<json>` | Mid-session config (e.g. `{"model":"…","effort":"…","persistent":true,"service_tier":"priority"}`). A running turn keeps the settings it began with. Codex-server-driven. |
 
 ### `start` parameters
 
@@ -130,7 +131,7 @@ Codex-specific (all optional):
 | `sandbox` | Forwarded as `thread/start.sandbox` and converted to the tagged-enum form for `turn/start.sandboxPolicy`. |
 | `effort` | Forwarded as `turn/start.effort`. |
 | `persistent` | `true` runs every turn in persistent mode: `turn/start.effort` is `persistent`, and `effort` waits underneath until the mode goes off. |
-| `service_tier` | Forwarded as `turn/start.serviceTier`: the id of one of the model's service tiers, such as `priority`. Read at `start` only; left out, codex uses its own setting. |
+| `service_tier` | Forwarded as `turn/start.serviceTier`: the id of one of the model's service tiers, such as `priority`. Left out or empty is standard speed and goes out as `default`: codex keeps a thread at the tier of its last turn when a turn names none. Codex takes a tier the model does not have without a word, so the server checks it against `-models`. Each `api_call` event names the tier it ran at. |
 | `auto_approve` | Convenience boolean — sets `approval=never`, `sandbox=workspace-write`. |
 | `disabled_tools` | Tool-store's codex tool names to turn off at app-server spawn. A codex feature name (`shell_tool`, `unified_exec`, `view_image`, `image_generation`, `multi_agent`, `browser_use`, `computer_use`, `apps`, `plugins`, `sleep_tool`, `code_mode_host`) becomes `--disable <feature>`; `web_search` becomes `-c web_search="disabled"`. Any other name fails the start with an error naming it. Read once, when the app-server spawns. |
 

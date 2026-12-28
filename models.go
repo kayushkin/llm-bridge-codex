@@ -47,6 +47,13 @@ type codexCatalogModel struct {
 		Effort      string `json:"effort"`
 		Description string `json:"description"`
 	} `json:"supported_reasoning_levels"`
+	// ServiceTiers are the speeds beside the standard one that the login's
+	// plan offers.
+	ServiceTiers []struct {
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	} `json:"service_tiers"`
 }
 
 func runModels(stdout, stderr io.Writer) int {
@@ -114,13 +121,23 @@ func modelListOfCatalog(raw []byte, programVersion string) (msg.HarnessModelList
 			return msg.HarnessModelList{}, fmt.Errorf("codex's model catalog lists a model without a slug or a name: %+v", model)
 		}
 		offered := msg.HarnessModel{ID: msg.ModelID(model.Slug), Name: model.DisplayName, Description: model.Description,
-			Efforts: []msg.HarnessModelEffort{}, DefaultEffort: model.DefaultReasoningLevel, ContextWindow: model.ContextWindow}
+			Efforts: []msg.HarnessModelEffort{}, DefaultEffort: model.DefaultReasoningLevel, ContextWindow: model.ContextWindow,
+			ServiceTiers: []msg.HarnessModelServiceTier{}}
 		for _, level := range model.SupportedReasoningLevels {
 			if level.Effort == msg.EffortPersistent {
 				offered.SupportsPersistent = true
 				continue
 			}
 			offered.Efforts = append(offered.Efforts, msg.HarnessModelEffort{Value: level.Effort, Description: level.Description})
+		}
+		for _, tier := range model.ServiceTiers {
+			if tier.ID == "" || tier.Name == "" {
+				return msg.HarnessModelList{}, fmt.Errorf("codex's model catalog gives %s a service tier without an id or a name: %+v", model.Slug, tier)
+			}
+			// OutsidePlan stays false: a ChatGPT plan covers every tier the
+			// catalog offers it, and uses its allowance up faster at one
+			// (learn.chatgpt.com/docs/agent-configuration/speed, 2026-12-28).
+			offered.ServiceTiers = append(offered.ServiceTiers, msg.HarnessModelServiceTier{ID: tier.ID, Name: tier.Name, Description: tier.Description})
 		}
 		list.Models = append(list.Models, offered)
 	}

@@ -56,6 +56,7 @@ type Translator struct {
 	// threshold, including its undocumented internal default.
 	autoCompactThresholdTokens map[string]int              // threadID → explicit total-context limit
 	model                      string                      // model for this thread, including any turn override or reroute
+	serviceTier                string                      // speed the running turn started at; "" is standard
 	finalAnswerIDs             map[string]struct{}         // item IDs that are "final_answer" phase
 	startedTools               map[string]struct{}         // item IDs already emitted as tool_call
 	completedTools             map[string]struct{}         // item IDs already emitted as tool_result
@@ -559,6 +560,20 @@ func (t *Translator) setModel(model string) {
 	t.model = model
 }
 
+// setServiceTier records the speed of the turn about to start, "" for
+// standard, for the calls it will make.
+func (t *Translator) setServiceTier(serviceTier string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.serviceTier = serviceTier
+}
+
+func (t *Translator) currentServiceTier() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.serviceTier
+}
+
 func (t *Translator) currentModel() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -614,7 +629,7 @@ func (t *Translator) registerHandlers(register func(string, NotificationHandler)
 		// Publish the call before the next tool starts so a budget can stop the turn.
 		event := t.event(msg.EventAPICall)
 		event.APICall = &msg.APICallEvent{Model: t.currentModel(), InputTokens: last.InputTokens - last.CachedInputTokens,
-			CacheReadTokens: last.CachedInputTokens, OutputTokens: last.OutputTokens}
+			CacheReadTokens: last.CachedInputTokens, OutputTokens: last.OutputTokens, ServiceTier: t.currentServiceTier()}
 		t.emit(event)
 	})
 

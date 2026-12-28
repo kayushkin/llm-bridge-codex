@@ -791,6 +791,9 @@ func (b *Bridge) HandleConfig(configJSON string) {
 		Model      string `json:"model,omitempty"`
 		Effort     string `json:"effort,omitempty"`
 		Persistent *bool  `json:"persistent,omitempty"`
+		// ServiceTier is nil when the change says nothing about speed, and
+		// empty for standard speed.
+		ServiceTier *string `json:"service_tier,omitempty"`
 	}
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
 		log.Printf("[bridge] parse config: %v", err)
@@ -806,6 +809,10 @@ func (b *Bridge) HandleConfig(configJSON string) {
 	if cfg.Persistent != nil {
 		b.cfg.Persistent = *cfg.Persistent
 		log.Printf("[bridge] persistent mode set to %t", *cfg.Persistent)
+	}
+	if cfg.ServiceTier != nil {
+		b.cfg.ServiceTier = *cfg.ServiceTier
+		log.Printf("[bridge] service tier set to %s", turnServiceTier(b.cfg))
 	}
 }
 
@@ -861,6 +868,21 @@ func turnEffort(cfg Config) string {
 	return cfg.Effort
 }
 
+// codexStandardServiceTier is codex's word for standard speed.
+const codexStandardServiceTier = "default"
+
+// turnServiceTier is the service tier a turn starts with, and it is always
+// sent: codex gives a turn that names none, or null, the tier the thread's last
+// turn ran at, so a chat could never go back to standard speed (measured
+// against codex-cli 0.180.0 on 2026-12-28, which also takes any made-up tier
+// without a word).
+func turnServiceTier(cfg Config) string {
+	if cfg.ServiceTier == "" {
+		return codexStandardServiceTier
+	}
+	return cfg.ServiceTier
+}
+
 func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 	// Drain any stale turnDone signals.
 	select {
@@ -872,6 +894,7 @@ func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 	if b.cfg.CodexModel != "" {
 		b.trans.setModel(b.cfg.CodexModel)
 	}
+	b.trans.setServiceTier(b.cfg.ServiceTier)
 	b.activityClock.beginTurn()
 	started, err := b.codex.TurnStart(ctx, &TurnStartParams{
 		ThreadID:       b.threadID,
@@ -880,7 +903,7 @@ func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 		ApprovalPolicy: b.cfg.ApprovalMode,
 		SandboxPolicy:  sandboxModeToPolicy(b.cfg.SandboxPolicy),
 		Effort:         turnEffort(b.cfg),
-		ServiceTier:    b.cfg.ServiceTier,
+		ServiceTier:    turnServiceTier(b.cfg),
 	})
 	if err != nil {
 		return fmt.Errorf("turn/start: %w", err)
