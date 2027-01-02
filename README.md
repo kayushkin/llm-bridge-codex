@@ -4,7 +4,7 @@ Harness bridge for [Codex](https://github.com/openai/codex), translating between
 
 ## Architecture
 
-Codex ships an in-process JSON-RPC server (`codex app-server --listen ws://…`). This bridge spawns it (or attaches to an existing one), connects via WebSocket, performs the standard `initialize` / `initialized` handshake, then translates between Codex's notification / request stream and the canonical `msg.Event` shape.
+Codex ships an in-process JSON-RPC server (`codex app-server --listen ws://…`). This bridge spawns one per session, connects via WebSocket, performs the standard `initialize` / `initialized` handshake, then translates between Codex's notification / request stream and the canonical `msg.Event` shape.
 
 ```
 llm-bridge (stdin JSON-RPC)
@@ -21,6 +21,12 @@ stdout NDJSON (canonical msg.Event)
 ```
 
 Multi-turn continuity is delegated to the Codex thread (`b.threadID` retained across turns). Authentication is bootstrapped by reading `~/.codex/auth.json` (`chatgpt` mode) on `start` and forwarding the access token via `account/login/start`; if no auth file is present the bridge continues anyway and Codex falls back to its own ambient credentials.
+
+### Starting and ending the app-server
+
+A start waits as long as the app-server process runs, up to five minutes, and fails at once when the process ends (`appServerStartTimeout` in `appserver.go` says what was measured). When a start, resume or fork fails, the next `message`, `resume` or `compact` tries to open the conversation again, with the settings as they are by then. The prompt that failed is not run again.
+
+The app-server does not outlive the bridge. A bridge that shuts down stops it, and on Linux the kernel kills it when the bridge is killed (`end_with_this_process_linux.go`). macOS has no such setting, so there it outlives a killed bridge.
 
 ## Build
 
@@ -110,7 +116,7 @@ Credentials are intentionally **not** routed through `aiauth` for this harness �
 | Method | Description |
 |--------|-------------|
 | `start` | Initialize bridge, spawn / connect to codex `app-server`, optionally fork from a parent thread (`fork=<threadID>`) or resume one (`resume=true`), then run the first turn if `prompt` is set. |
-| `message` | Run a follow-up turn on the existing thread with the supplied `content`. |
+| `message` | Run a follow-up turn on the existing thread with the supplied `content`, opening the thread first when `start` failed to. |
 | `compact` | Trigger `thread/compact/start` for context compaction. |
 | `resume` | Send a "Continue where you left off." turn on the existing thread. |
 | `set_model` | Update the model used for subsequent turns (in-process; no codex call). |

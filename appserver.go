@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -14,16 +15,31 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// appServerStartTimeout is how long a codex app-server that is still running may
+// take to answer. One that ends fails its start at once, so only a slow start
+// waits. Codex opens its databases before it listens: on a busy spinning disk
+// that took 21 seconds on 2027-01-01 and 119 on 2026-12-28, where the median of
+// 46 starts was 1.2. The limit was 15 seconds until then, and failed both.
+const appServerStartTimeout = 5 * time.Minute
+
+// appServerHandshakeTimeout is how long one connection may take to answer
+// initialize before the start tries another.
+const appServerHandshakeTimeout = 30 * time.Second
+
 // AppServer manages the codex app-server process and WebSocket connection.
 type AppServer struct {
 	mu sync.Mutex
 
-	cmd    *exec.Cmd
-	client *WSClient
+	process *appServerProcess
+	client  *WSClient
 
 	codexPath string
-	port      int
-	workdir   string
+	// configuredPort is the port every start listens on, or 0 for a free one
+	// picked at each start. port is the one the running app-server has.
+	configuredPort int
+	port           int
+	workdir        string
+	startTimeout   time.Duration
 
 	// extraArgs is appended to the `codex app-server` command line at
 	// Start. Used for per-session `-c key=value` config overrides
@@ -42,11 +58,12 @@ type AppServer struct {
 
 func NewAppServer(codexPath string, port int, workdir string) *AppServer {
 	return &AppServer{
-		codexPath:     codexPath,
-		port:          port,
-		workdir:       workdir,
-		notifHandlers: make(map[string]NotificationHandler),
-		reqHandlers:   make(map[string]RequestHandler),
+		codexPath:      codexPath,
+		configuredPort: port,
+		workdir:        workdir,
+		startTimeout:   appServerStartTimeout,
+		notifHandlers:  make(map[string]NotificationHandler),
+		reqHandlers:    make(map[string]RequestHandler),
 	}
 }
 
@@ -86,7 +103,9 @@ func (a *AppServer) Client() func() *WSClient {
 	}
 }
 
-// Start spawns the app-server and connects via WebSocket.
+// Start spawns the app-server and connects via WebSocket. It waits as long as
+// the process runs, up to startTimeout, and fails at once when it ends. A
+// failed start leaves no process behind, so Start can be called again.
 //
 // Always spawns fresh — the prior "attach to existing instance on the same
 // port" optimization was actively harmful once per-session `-c hooks=…`
@@ -94,12 +113,13 @@ func (a *AppServer) Client() func() *WSClient {
 // spawned with a different session's hook URL, so the prehook never
 // reached the right bridge_id and parked under the wrong session.
 //
-// If a.port is 0 the bridge picks an ephemeral port (so concurrent codex
-// sessions on the same host don't collide on a hardcoded port).
+// With no configured port the bridge picks an ephemeral one (so concurrent
+// codex sessions on the same host don't collide on a hardcoded port).
 func (a *AppServer) Start(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	a.port = a.configuredPort
 	if a.port == 0 {
 		port, err := pickFreePort()
 		if err != nil {
@@ -117,46 +137,70 @@ func (a *AppServer) Start(ctx context.Context) error {
 	cmd.Stdout = os.Stderr // Bridge stdout is reserved for NDJSON events
 	cmd.Stderr = os.Stderr
 
-	if err := cmd.Start(); err != nil {
+	process, err := startAppServerProcess(cmd)
+	if err != nil {
 		return fmt.Errorf("spawn codex app-server: %w", err)
 	}
-	a.cmd = cmd
-	log.Printf("[appserver] spawned pid=%d on %s", cmd.Process.Pid, listenAddr)
+	log.Printf("[appserver] spawned pid=%d on %s", process.process.Pid, listenAddr)
 
-	// Poll for the WebSocket to become available.
+	spawnedAt := time.Now()
+	if err := a.connectWhenReady(ctx, process); err != nil {
+		process.stop(appServerStopGrace)
+		return err
+	}
+	a.process = process
+	log.Printf("[appserver] connected %s after startup", time.Since(spawnedAt).Round(100*time.Millisecond))
+	return nil
+}
+
+// connectWhenReady tries to connect until process answers, process ends, or
+// startTimeout passes.
+func (a *AppServer) connectWhenReady(ctx context.Context, process *appServerProcess) error {
+	startContext, cancel := context.WithTimeout(ctx, a.startTimeout)
+	defer cancel()
+
+	lastConnectError := errors.New("no connection tried yet")
 	backoff := 100 * time.Millisecond
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
+	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-process.exited:
+			return fmt.Errorf("codex app-server ended before it was ready: %s", process.exitDescription)
+		case <-startContext.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("codex app-server is running but was not ready within %s: %w", a.startTimeout, lastConnectError)
 		case <-time.After(backoff):
 		}
 
-		if err := a.connect(); err == nil {
-			log.Printf("[appserver] connected after startup")
+		err := a.connect(startContext)
+		if err == nil {
 			return nil
 		}
+		lastConnectError = err
 
 		if backoff < 2*time.Second {
 			backoff *= 2
 		}
 	}
-
-	return fmt.Errorf("app-server did not become ready within 15s")
 }
 
-// Shutdown closes the WebSocket but leaves the app-server process running.
-func (a *AppServer) Shutdown() {
+// Connected reports whether the app-server runs and its connection is open.
+func (a *AppServer) Connected() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.client != nil {
-		a.client.Close()
-		a.client = nil
+	if a.process == nil || a.client == nil || a.process.hasExited() {
+		return false
+	}
+	select {
+	case <-a.client.Done():
+		return false
+	default:
+		return true
 	}
 }
 
-// Kill stops the app-server process entirely.
+// Kill closes the connection and stops the app-server process.
 func (a *AppServer) Kill() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -165,24 +209,15 @@ func (a *AppServer) Kill() {
 		a.client.Close()
 		a.client = nil
 	}
-
-	if a.cmd != nil && a.cmd.Process != nil {
-		_ = a.cmd.Process.Signal(os.Interrupt)
-		done := make(chan error, 1)
-		go func() { done <- a.cmd.Wait() }()
-
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			_ = a.cmd.Process.Kill()
-		}
-		a.cmd = nil
+	if a.process != nil {
+		a.process.stop(appServerStopGrace)
+		a.process = nil
 	}
 }
 
-func (a *AppServer) connect() error {
+func (a *AppServer) connect(ctx context.Context) error {
 	u := url.URL{Scheme: "ws", Host: fmt.Sprintf("127.0.0.1:%d", a.port)}
-	conn, _, err := websocket.DefaultDialer.Dial(u.String(), nil)
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
 		return err
 	}
@@ -200,7 +235,7 @@ func (a *AppServer) connect() error {
 	go client.ReadPump()
 
 	// Two-step handshake: initialize + initialized.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, appServerHandshakeTimeout)
 	defer cancel()
 
 	initParams := map[string]any{

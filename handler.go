@@ -24,10 +24,10 @@ type Bridge struct {
 	bridgeID string // server-assigned bridge_session_id (stable PK)
 	clientID string // frontend correlation key
 	threadID string // current Codex thread ID — the harness_session_id; rotates on resume/fork
-	// resumeFailure is why the last resume left the session with no thread,
-	// so a later message says why it cannot run instead of "no active thread".
-	resumeFailure error
-	turnDone      chan struct{}
+	// openSessionThread opens the thread the start request asked for. It is kept
+	// so a request that finds no thread, because that failed, tries again.
+	openSessionThread func(context.Context) error
+	turnDone          chan struct{}
 	// SIGINT can arrive on a separate goroutine. Publish both IDs together.
 	activeTurn atomic.Pointer[TurnInterruptParams]
 	// activityClock hears about everything the app-server sends; startTurn
@@ -118,7 +118,7 @@ func (b *Bridge) Init(ctx context.Context, sessionID, clientID string, emit func
 	}
 
 	// Note: app.Start is deferred to ensureAppServer (called from
-	// HandleStart / HandleResumeThread) so per-session `-c key=value`
+	// startThread / resumeThread) so per-session `-c key=value`
 	// config overrides like sandbox_workspace_write.network_access can be
 	// applied before the codex process spawns.
 
@@ -127,12 +127,17 @@ func (b *Bridge) Init(ctx context.Context, sessionID, clientID string, emit func
 
 // ensureAppServer starts the codex app-server with any extra `-c` args
 // derived from b.cfg, then connects and authenticates. Idempotent — safe
-// to call from both HandleStart and HandleResumeThread. Must be called
-// AFTER applyStartConfig so b.cfg reflects the session's overrides.
+// to call from both startThread and resumeThread, and again after either
+// failed. Must be called AFTER applyStartConfig so b.cfg reflects the
+// session's overrides.
 func (b *Bridge) ensureAppServer(ctx context.Context) error {
 	if b.codex != nil {
-		// Already started.
-		return nil
+		if b.app.Connected() {
+			return nil
+		}
+		log.Printf("[bridge] the app-server is gone; starting another")
+		b.app.Kill()
+		b.codex = nil
 	}
 
 	extraArgs, err := b.buildAppServerExtraArgs()
@@ -502,12 +507,55 @@ func (b *Bridge) applyCanonicalPermissionMode(mode string) {
 	}
 }
 
+// openThread applies the start request's settings once and opens the session's
+// thread with open. It keeps both, so ensureThread can try again.
+func (b *Bridge) openThread(ctx context.Context, params StartParams, open func(context.Context, StartParams) error) error {
+	settingsApplied := false
+	b.openSessionThread = func(ctx context.Context) error {
+		// Once only: by a later try the person may have changed the model or
+		// the permission mode, and the start request's must not come back.
+		if !settingsApplied {
+			if err := b.applyStartConfig(params); err != nil {
+				return err
+			}
+			settingsApplied = true
+		}
+		return open(ctx, params)
+	}
+	return b.openSessionThread(ctx)
+}
+
+// ensureThread makes sure the session has a thread, opening it again when the
+// start request failed to. Until 2027-01-01 a session whose app-server was slow
+// once answered every message with that first failure until the idle reaper
+// ended the wrapper.
+func (b *Bridge) ensureThread(ctx context.Context) error {
+	if b.threadID != "" {
+		return nil
+	}
+	if b.openSessionThread == nil {
+		return fmt.Errorf("no active thread")
+	}
+	log.Printf("[bridge] the session has no thread; trying again to open it")
+	if err := b.openSessionThread(ctx); err != nil {
+		return fmt.Errorf("the conversation could not be opened, so this did not run; send it again to retry: %w", err)
+	}
+	return nil
+}
+
 // HandleStart creates a new thread and starts the first turn.
 func (b *Bridge) HandleStart(ctx context.Context, params StartParams) error {
-	if err := b.applyStartConfig(params); err != nil {
+	if err := b.openThread(ctx, params, b.startThread); err != nil {
 		return err
 	}
+	if params.Prompt == "" {
+		return nil
+	}
+	return b.startTurn(ctx, params.Prompt)
+}
 
+// startThread opens a new thread, or a fork of params.Fork.
+func (b *Bridge) startThread(ctx context.Context, params StartParams) error {
 	if err := b.ensureAppServer(ctx); err != nil {
 		return err
 	}
@@ -553,29 +601,21 @@ func (b *Bridge) HandleStart(ctx context.Context, params StartParams) error {
 		b.trans.SetSessionID(b.threadID)
 		log.Printf("[bridge] started thread %s", b.threadID)
 	}
-	if err := b.setAutoCompactThreshold(ctx); err != nil {
-		return err
-	}
-
-	if params.Prompt == "" {
-		return nil
-	}
-
-	return b.startTurn(ctx, params.Prompt)
+	return b.setAutoCompactThreshold(ctx)
 }
 
 // HandleMessage sends a follow-up message to the existing thread.
 func (b *Bridge) HandleMessage(ctx context.Context, content string) error {
-	if b.threadID == "" {
-		return b.noActiveThreadError()
+	if err := b.ensureThread(ctx); err != nil {
+		return err
 	}
 	return b.startTurn(ctx, content)
 }
 
 // HandleResume resumes a previously interrupted thread by sending a continuation prompt.
 func (b *Bridge) HandleResume(ctx context.Context) error {
-	if b.threadID == "" {
-		return b.noActiveThreadError()
+	if err := b.ensureThread(ctx); err != nil {
+		return err
 	}
 	return b.startTurn(ctx, "Continue where you left off.")
 }
@@ -621,34 +661,31 @@ func threadToResume(state *State, bridgeSessionID string, params StartParams) (s
 	return sentThread, nil
 }
 
-// HandleResumeThread resumes an existing thread by ID using the ThreadResume
-// API, then starts a turn only if the start carried a prompt.
+// HandleResumeThread resumes the session's existing thread, then starts a turn
+// only if the start carried a prompt.
+//
+// Resuming opens the thread and waits, as Claude Code's resume does. It
+// used to start a "Continue where you left off." turn every time, so
+// every respawn of a finished conversation — a mode switch back from
+// pty, a resume after the idle reaper — put a turn nobody asked for
+// ahead of the person's message. A turn the restart cut off is not lost
+// by this: the server sends that turn's message again itself
+// (autoResume in llm-bridge-server).
+func (b *Bridge) HandleResumeThread(ctx context.Context, params StartParams) error {
+	if err := b.openThread(ctx, params, b.resumeThread); err != nil {
+		return err
+	}
+	if params.Prompt == "" {
+		return nil
+	}
+	return b.startTurn(ctx, params.Prompt)
+}
+
+// resumeThread resumes an existing thread by ID using the ThreadResume API.
 // Codex mints a new thread_id on resume; we record (bridge_session_id, new
 // thread_id) under WAL so the chain survives bridge crashes — exactly the
 // stub-rollout case that motivated this design.
-// noActiveThreadError is the error for a request that needs a thread when
-// there is none, naming the failed resume that left it so when there was one.
-func (b *Bridge) noActiveThreadError() error {
-	if b.resumeFailure != nil {
-		return fmt.Errorf("no active thread: resuming the conversation failed, so this message cannot run; start the session again to retry the resume: %w", b.resumeFailure)
-	}
-	return fmt.Errorf("no active thread")
-}
-
-func (b *Bridge) HandleResumeThread(ctx context.Context, params StartParams) (resumeError error) {
-	defer func() {
-		if resumeError != nil && b.threadID == "" {
-			b.resumeFailure = resumeError
-		} else if resumeError == nil {
-			b.resumeFailure = nil
-		}
-	}()
-	// applyStartConfig must run before ensureAppServer so per-session
-	// app-server args (codex_hooks, disable_network, disabled_tools) are
-	// populated on b.cfg before the spawn.
-	if err := b.applyStartConfig(params); err != nil {
-		return err
-	}
+func (b *Bridge) resumeThread(ctx context.Context, params StartParams) error {
 	if err := b.ensureAppServer(ctx); err != nil {
 		return err
 	}
@@ -677,20 +714,7 @@ func (b *Bridge) HandleResumeThread(ctx context.Context, params StartParams) (re
 	b.threadID = newID
 	b.trans.SetSessionID(b.threadID)
 	log.Printf("[bridge] resumed thread %s (parent %s)", b.threadID, parent)
-	if err := b.setAutoCompactThreshold(ctx); err != nil {
-		return err
-	}
-	// Resuming opens the thread and waits, as Claude Code's resume does. It
-	// used to start a "Continue where you left off." turn every time, so
-	// every respawn of a finished conversation — a mode switch back from
-	// pty, a resume after the idle reaper — put a turn nobody asked for
-	// ahead of the person's message. A turn the restart cut off is not lost
-	// by this: the server sends that turn's message again itself
-	// (autoResume in llm-bridge-server).
-	if params.Prompt == "" {
-		return nil
-	}
-	return b.startTurn(ctx, params.Prompt)
+	return b.setAutoCompactThreshold(ctx)
 }
 
 // setAutoCompactThreshold reads configuration once after Codex creates a
@@ -744,8 +768,8 @@ func (b *Bridge) closeCodexHoldingThread(threadID string) error {
 
 // HandleCompact triggers context compaction on the thread.
 func (b *Bridge) HandleCompact(ctx context.Context) error {
-	if b.threadID == "" {
-		return b.noActiveThreadError()
+	if err := b.ensureThread(ctx); err != nil {
+		return err
 	}
 	return b.codex.ThreadCompactStart(ctx, &ThreadCompactParams{ThreadID: b.threadID})
 }
@@ -932,7 +956,7 @@ func (b *Bridge) startTurn(ctx context.Context, prompt string) error {
 	return err
 }
 
-// Shutdown gracefully disconnects from the app-server.
+// Shutdown interrupts the running turn and stops the app-server.
 func (b *Bridge) Shutdown() {
 	if b.activeTurn.Load() != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -942,7 +966,7 @@ func (b *Bridge) Shutdown() {
 		}
 	}
 	if b.app != nil {
-		b.app.Shutdown()
+		b.app.Kill()
 	}
 	if b.state != nil {
 		b.state.Close()
